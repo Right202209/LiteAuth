@@ -3,8 +3,13 @@ dist/
 coverage/
 src-tauri/target/
 src-tauri/gen/
+.claude/
+.agents/
 *.log
 .DS_Store
 Thumbs.db
 .env
 .env.*
+*.dat
+*.bak
+*.liteauth
