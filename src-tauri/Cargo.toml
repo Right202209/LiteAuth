@@ -1,0 +1,62 @@
+[package]
+name = "liteauth"
+version = "0.1.0"
+description = "Lightweight, offline-first, locally encrypted 2FA desktop client for Windows 10/11"
+authors = ["LiteAuth Contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "liteauth_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "liteauth"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aes-gcm = "0.10"
+argon2 = "0.5"
+data-encoding = "2"
+directories = "6"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+qrcode = "0.14"
+rand = "0.8"
+rqrr = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-global-shortcut = "2"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Memory",
+  "Win32_System_StationsAndDesktops",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

@@ -1,0 +1,110 @@
+pub mod commands;
+pub mod error;
+pub mod otp;
+pub mod qr;
+pub mod system;
+pub mod vault;
+
+#[cfg(windows)]
+pub fn run() {
+    use commands::tauri_commands::{self, apply_runtime_settings};
+    use commands::AppState;
+    use system::tray::setup_tray;
+    use system::windows_security::is_windows_workstation_locked;
+    use tauri::{Emitter, Manager, WindowEvent};
+
+    let app_state = AppState::new_default().expect("failed to initialize LiteAuth vault");
+
+    tauri::Builder::default()
+        .manage(app_state)
+        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
+            setup_tray(app)?;
+
+            if let Some(window) = app.get_webview_window("main") {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(status) = state.get_vault_status() {
+                        if status.unlocked {
+                            let _ = apply_runtime_settings(app.handle(), &window, &status.settings);
+                        }
+                    }
+                }
+            }
+
+            // Background security monitor: enforces idle auto-lock and Windows session lock (Win+L)
+            let monitor_handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if let Some(state) = monitor_handle.try_state::<AppState>() {
+                    let locked_by_idle = state.check_and_enforce_idle_lock();
+                    let locked_by_session = if !locked_by_idle
+                        && state.should_lock_on_windows_lock()
+                        && is_windows_workstation_locked()
+                    {
+                        let _ = state.lock_vault();
+                        true
+                    } else {
+                        false
+                    };
+                    if locked_by_idle || locked_by_session {
+                        let _ = monitor_handle.emit("vault-locked", ());
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let close_to_tray = window
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .and_then(|s| s.get_vault_status().ok())
+                    .map(|st| st.settings.close_to_tray)
+                    .unwrap_or(true);
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    let _ = state.lock_vault();
+                    let _ = state.clear_clipboard_if_sensitive();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            tauri_commands::get_vault_status,
+            tauri_commands::unlock_vault,
+            tauri_commands::lock_vault,
+            tauri_commands::list_accounts,
+            tauri_commands::add_account,
+            tauri_commands::add_accounts_batch,
+            tauri_commands::update_account,
+            tauri_commands::delete_account,
+            tauri_commands::reorder_accounts,
+            tauri_commands::increment_hotp,
+            tauri_commands::copy_account_otp,
+            tauri_commands::reveal_account_secret,
+            tauri_commands::parse_uri,
+            tauri_commands::decode_qr_image_base64,
+            tauri_commands::decode_qr_from_clipboard,
+            tauri_commands::begin_screen_snip,
+            tauri_commands::finish_screen_snip,
+            tauri_commands::cancel_screen_snip,
+            tauri_commands::set_master_password,
+            tauri_commands::remove_master_password,
+            tauri_commands::update_settings,
+            tauri_commands::set_always_on_top,
+            tauri_commands::hide_window,
+            tauri_commands::export_backup_base64,
+            tauri_commands::import_backup_base64,
+            tauri_commands::get_system_clock,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running LiteAuth");
+}
+
+#[cfg(not(windows))]
+pub fn run() {
+    eprintln!("LiteAuth desktop runtime targets Windows 10/11 (Tauri 2 + WebView2).");
+}

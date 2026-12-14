@@ -1,0 +1,587 @@
+#[cfg(windows)]
+pub mod tauri_commands;
+
+use std::sync::{Arc, Mutex};
+
+use data_encoding::BASE64;
+use serde::Serialize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::error::{IpcError, LiteAuthError, Result};
+use crate::otp::migration::parse_migration_uri;
+use crate::otp::uri::{parse_otpauth_uri, ParsedOtpAccount};
+use crate::qr::{
+    capture_virtual_screen_png, decode_qr_from_cropped_png, decode_qr_from_image_bytes,
+    decode_qr_from_rgba, parse_qr_payloads_to_accounts, ScreenCapturePreview, ScreenRegion,
+};
+use crate::system::clipboard::{default_clipboard_backend, ClipboardBackend, ClipboardManager};
+use crate::vault::crypto::{default_key_protector, KdfParams, KeyProtector};
+use crate::vault::model::{
+    AccountOtpView, AddAccountInput, AuthMode, RevealedAccountSecret, UpdateAccountInput,
+    VaultSettings, VaultStatus,
+};
+use crate::vault::service::{current_unix_ms, VaultService};
+use crate::vault::storage::VaultStorage;
+
+const MAX_QR_BASE64_LEN: usize = 28 * 1024 * 1024;
+const MAX_BACKUP_BASE64_LEN: usize = 14 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+pub struct ParsedAccountPreview {
+    #[zeroize(skip)]
+    pub issuer: String,
+    #[zeroize(skip)]
+    pub name: String,
+    #[zeroize(skip)]
+    pub otp_type: crate::otp::OtpType,
+    #[zeroize(skip)]
+    pub algorithm: crate::otp::OtpAlgorithm,
+    #[zeroize(skip)]
+    pub digits: u8,
+    #[zeroize(skip)]
+    pub period: u32,
+    #[zeroize(skip)]
+    pub counter: u64,
+    /// Passed back to `add_account` only when user confirms adding from parsed preview.
+    pub secret: String,
+}
+
+impl std::fmt::Debug for ParsedAccountPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedAccountPreview")
+            .field("issuer", &self.issuer)
+            .field("name", &self.name)
+            .field("otp_type", &self.otp_type)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl From<ParsedOtpAccount> for ParsedAccountPreview {
+    fn from(acc: ParsedOtpAccount) -> Self {
+        Self {
+            issuer: acc.issuer,
+            name: acc.name,
+            otp_type: acc.otp_type,
+            algorithm: acc.algorithm,
+            digits: acc.digits,
+            period: acc.period,
+            counter: acc.counter,
+            secret: (*acc.secret).clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CopyOtpResult {
+    pub copied: bool,
+    pub clear_after_seconds: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemClockInfo {
+    pub unix_ms: u64,
+}
+
+/// Core thread-safe application state shared across all IPC commands.
+pub struct AppState {
+    vault: Mutex<VaultService>,
+    clipboard: ClipboardManager,
+    pending_snip_png: Mutex<Option<Vec<u8>>>,
+    last_activity_ms: Mutex<u64>,
+}
+
+impl AppState {
+    pub fn new_default() -> Result<Self> {
+        let path = VaultStorage::default_path()?;
+        Self::new_with_deps(
+            VaultStorage::new(path),
+            default_key_protector(),
+            KdfParams::default(),
+            default_clipboard_backend(),
+        )
+    }
+
+    pub fn new_with_deps(
+        storage: VaultStorage,
+        protector: Box<dyn KeyProtector>,
+        kdf_params: KdfParams,
+        clipboard_backend: Arc<dyn ClipboardBackend>,
+    ) -> Result<Self> {
+        let service = VaultService::new(storage, protector, kdf_params)?;
+        Ok(Self {
+            vault: Mutex::new(service),
+            clipboard: ClipboardManager::new(clipboard_backend),
+            pending_snip_png: Mutex::new(None),
+            last_activity_ms: Mutex::new(current_unix_ms()),
+        })
+    }
+
+    pub fn touch_activity(&self) {
+        if let Ok(mut guard) = self.last_activity_ms.lock() {
+            *guard = current_unix_ms();
+        }
+    }
+
+    /// Checks whether the vault has exceeded its configured idle auto-lock timeout
+    /// and locks it immediately if so. Returns true if it transitioned to locked.
+    pub fn check_and_enforce_idle_lock(&self) -> bool {
+        let now_ms = current_unix_ms();
+        let last_ms = self.last_activity_ms.lock().map(|g| *g).unwrap_or(now_ms);
+        let should_lock = {
+            let Ok(vault) = self.vault.lock() else {
+                return false;
+            };
+            let st = vault.status();
+            if !st.unlocked
+                || st.auth_mode != AuthMode::MasterPassword
+                || st.settings.auto_lock_minutes == 0
+            {
+                false
+            } else {
+                let timeout_ms = u64::from(st.settings.auto_lock_minutes) * 60_000;
+                now_ms.saturating_sub(last_ms) >= timeout_ms
+            }
+        };
+        if should_lock {
+            let _ = self.lock_vault();
+            return true;
+        }
+        false
+    }
+
+    pub fn should_lock_on_windows_lock(&self) -> bool {
+        let Ok(vault) = self.vault.lock() else {
+            return false;
+        };
+        let st = vault.status();
+        st.unlocked && st.auth_mode == AuthMode::MasterPassword && st.settings.lock_on_windows_lock
+    }
+
+    pub fn get_vault_status(&self) -> std::result::Result<VaultStatus, IpcError> {
+        self.check_and_enforce_idle_lock();
+        let vault = self.lock_vault_mutex()?;
+        Ok(vault.status())
+    }
+
+    pub fn unlock_vault(
+        &self,
+        password: Option<String>,
+    ) -> std::result::Result<VaultStatus, IpcError> {
+        let password = password.map(Zeroizing::new);
+        let status = {
+            let mut vault = self.lock_vault_mutex()?;
+            match password.as_deref() {
+                Some(pw) => vault.unlock_with_password(pw).map_err(IpcError::from)?,
+                None => vault.unlock_dpapi().map_err(IpcError::from)?,
+            }
+        };
+        self.touch_activity();
+        Ok(status)
+    }
+
+    pub fn lock_vault(&self) -> std::result::Result<VaultStatus, IpcError> {
+        let mut vault = self.lock_vault_mutex()?;
+        let status = vault.lock();
+        if let Ok(mut snip) = self.pending_snip_png.lock() {
+            *snip = None;
+        }
+        let _ = self.clipboard.clear_if_still_sensitive();
+        Ok(status)
+    }
+
+    pub fn clear_clipboard_if_sensitive(&self) -> std::result::Result<bool, IpcError> {
+        self.clipboard
+            .clear_if_still_sensitive()
+            .map_err(IpcError::from)
+    }
+
+    pub fn list_accounts(&self) -> std::result::Result<Vec<AccountOtpView>, IpcError> {
+        self.check_and_enforce_idle_lock();
+        let vault = self.lock_vault_mutex()?;
+        vault
+            .list_accounts(current_unix_ms())
+            .map_err(IpcError::from)
+    }
+
+    pub fn add_account(
+        &self,
+        input: AddAccountInput,
+    ) -> std::result::Result<AccountOtpView, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let mut vault = self.lock_vault_mutex()?;
+        vault
+            .add_account(input, current_unix_ms())
+            .map_err(IpcError::from)
+    }
+
+    pub fn add_accounts_batch(
+        &self,
+        inputs: Vec<AddAccountInput>,
+    ) -> std::result::Result<Vec<AccountOtpView>, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let mut vault = self.lock_vault_mutex()?;
+        vault
+            .add_accounts_batch(inputs, current_unix_ms())
+            .map_err(IpcError::from)
+    }
+
+    pub fn update_account(
+        &self,
+        input: UpdateAccountInput,
+    ) -> std::result::Result<AccountOtpView, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let mut vault = self.lock_vault_mutex()?;
+        vault
+            .update_account(input, current_unix_ms())
+            .map_err(IpcError::from)
+    }
+
+    pub fn delete_account(&self, id: &str) -> std::result::Result<(), IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let mut vault = self.lock_vault_mutex()?;
+        vault.delete_account(id).map_err(IpcError::from)
+    }
+
+    pub fn reorder_accounts(&self, ordered_ids: Vec<String>) -> std::result::Result<(), IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let mut vault = self.lock_vault_mutex()?;
+        vault.reorder_accounts(&ordered_ids).map_err(IpcError::from)
+    }
+
+    pub fn increment_hotp(&self, id: &str) -> std::result::Result<AccountOtpView, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let mut vault = self.lock_vault_mutex()?;
+        vault
+            .increment_hotp(id, current_unix_ms())
+            .map_err(IpcError::from)
+    }
+
+    pub fn copy_account_otp(&self, id: &str) -> std::result::Result<CopyOtpResult, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let (code, clear_after_seconds) = {
+            let vault = self.lock_vault_mutex()?;
+            let status = vault.status();
+            let code = Zeroizing::new(
+                vault
+                    .get_current_otp_code(id, current_unix_ms())
+                    .map_err(IpcError::from)?,
+            );
+            (code, status.settings.clipboard_clear_seconds)
+        };
+        self.clipboard
+            .copy_sensitive(&code, clear_after_seconds)
+            .map_err(IpcError::from)?;
+        Ok(CopyOtpResult {
+            copied: true,
+            clear_after_seconds,
+        })
+    }
+
+    pub fn reveal_account_secret(
+        &self,
+        id: &str,
+        master_password: Option<String>,
+    ) -> std::result::Result<RevealedAccountSecret, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let password = master_password.map(Zeroizing::new);
+        let vault = self.lock_vault_mutex()?;
+        vault
+            .reveal_account_secret(id, password.as_deref().map(String::as_str))
+            .map_err(IpcError::from)
+    }
+
+    pub fn parse_uri(
+        &self,
+        raw_uri: &str,
+    ) -> std::result::Result<Vec<ParsedAccountPreview>, IpcError> {
+        self.require_vault_unlocked()?;
+        let trimmed = raw_uri.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let parsed = if lower.starts_with("otpauth-migration://") {
+            parse_migration_uri(trimmed).map_err(IpcError::from)?
+        } else {
+            vec![parse_otpauth_uri(trimmed).map_err(IpcError::from)?]
+        };
+        Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
+    }
+
+    pub fn decode_qr_image_base64(
+        &self,
+        image_base64: &str,
+    ) -> std::result::Result<Vec<ParsedAccountPreview>, IpcError> {
+        self.require_vault_unlocked()?;
+        let clean = strip_data_url_prefix(image_base64);
+        if clean.is_empty() || clean.len() > MAX_QR_BASE64_LEN {
+            return Err(IpcError::from(LiteAuthError::QrDecodeFailed(
+                "Encoded image is empty or exceeds size limit".into(),
+            )));
+        }
+        let bytes = BASE64.decode(clean.as_bytes()).map_err(|_| {
+            IpcError::from(LiteAuthError::QrDecodeFailed("Invalid Base64 image".into()))
+        })?;
+        let payloads = decode_qr_from_image_bytes(&bytes).map_err(IpcError::from)?;
+        let parsed = parse_qr_payloads_to_accounts(&payloads).map_err(IpcError::from)?;
+        Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
+    }
+
+    pub fn decode_qr_from_clipboard(
+        &self,
+    ) -> std::result::Result<Vec<ParsedAccountPreview>, IpcError> {
+        self.require_vault_unlocked()?;
+        let img = self
+            .clipboard
+            .read_image_rgba()
+            .map_err(IpcError::from)?
+            .ok_or_else(|| {
+                IpcError::from(LiteAuthError::QrDecodeFailed(
+                    "Clipboard does not contain an image".into(),
+                ))
+            })?;
+        let payloads = decode_qr_from_rgba(img.0, img.1, img.2).map_err(IpcError::from)?;
+        let parsed = parse_qr_payloads_to_accounts(&payloads).map_err(IpcError::from)?;
+        Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
+    }
+
+    pub fn begin_screen_snip(&self) -> std::result::Result<ScreenCapturePreview, IpcError> {
+        self.require_vault_unlocked()?;
+        let (preview, png_bytes) = capture_virtual_screen_png().map_err(IpcError::from)?;
+        let mut guard = self.pending_snip_png.lock().map_err(|_| {
+            IpcError::from(LiteAuthError::SystemError("Snip state poisoned".into()))
+        })?;
+        *guard = Some(png_bytes);
+        Ok(preview)
+    }
+
+    pub fn finish_screen_snip(
+        &self,
+        region: ScreenRegion,
+    ) -> std::result::Result<Vec<ParsedAccountPreview>, IpcError> {
+        self.require_vault_unlocked()?;
+        let png_bytes = {
+            let mut guard = self.pending_snip_png.lock().map_err(|_| {
+                IpcError::from(LiteAuthError::SystemError("Snip state poisoned".into()))
+            })?;
+            guard.take().ok_or_else(|| {
+                IpcError::from(LiteAuthError::QrDecodeFailed(
+                    "No active screen capture session".into(),
+                ))
+            })?
+        };
+        let payloads = decode_qr_from_cropped_png(&png_bytes, &region).map_err(IpcError::from)?;
+        let parsed = parse_qr_payloads_to_accounts(&payloads).map_err(IpcError::from)?;
+        Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
+    }
+
+    pub fn cancel_screen_snip(&self) -> std::result::Result<(), IpcError> {
+        let mut guard = self.pending_snip_png.lock().map_err(|_| {
+            IpcError::from(LiteAuthError::SystemError("Snip state poisoned".into()))
+        })?;
+        *guard = None;
+        Ok(())
+    }
+
+    pub fn set_master_password(
+        &self,
+        current_password: Option<String>,
+        new_password: String,
+    ) -> std::result::Result<VaultStatus, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let current_password = current_password.map(Zeroizing::new);
+        let new_password = Zeroizing::new(new_password);
+        let mut vault = self.lock_vault_mutex()?;
+        vault
+            .set_master_password(
+                current_password.as_deref().map(String::as_str),
+                &new_password,
+            )
+            .map_err(IpcError::from)
+    }
+
+    pub fn remove_master_password(
+        &self,
+        current_password: String,
+    ) -> std::result::Result<VaultStatus, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let current_password = Zeroizing::new(current_password);
+        let mut vault = self.lock_vault_mutex()?;
+        vault
+            .remove_master_password(&current_password)
+            .map_err(IpcError::from)
+    }
+
+    pub fn update_settings(
+        &self,
+        settings: VaultSettings,
+    ) -> std::result::Result<VaultSettings, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let mut vault = self.lock_vault_mutex()?;
+        vault.update_settings(settings).map_err(IpcError::from)
+    }
+
+    pub fn export_backup_base64(&self, passphrase: &str) -> std::result::Result<String, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let vault = self.lock_vault_mutex()?;
+        let bytes = vault.export_backup(passphrase).map_err(IpcError::from)?;
+        Ok(BASE64.encode(&bytes))
+    }
+
+    pub fn import_backup_base64(
+        &self,
+        backup_base64: &str,
+        passphrase: &str,
+        replace_existing: bool,
+    ) -> std::result::Result<usize, IpcError> {
+        self.require_vault_unlocked()?;
+        let trimmed = backup_base64.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_BACKUP_BASE64_LEN {
+            return Err(IpcError::from(LiteAuthError::InvalidInput(
+                "Backup payload is empty or exceeds size limit".into(),
+            )));
+        }
+        let bytes = BASE64
+            .decode(trimmed.as_bytes())
+            .map_err(|_| IpcError::from(LiteAuthError::VaultCorrupted))?;
+        let mut vault = self.lock_vault_mutex()?;
+        vault
+            .import_backup(&bytes, passphrase, replace_existing)
+            .map_err(IpcError::from)
+    }
+
+    pub fn get_system_clock(&self) -> SystemClockInfo {
+        SystemClockInfo {
+            unix_ms: current_unix_ms(),
+        }
+    }
+
+    fn require_vault_unlocked(&self) -> std::result::Result<(), IpcError> {
+        self.check_and_enforce_idle_lock();
+        let vault = self.lock_vault_mutex()?;
+        if !vault.is_unlocked() {
+            return Err(IpcError::from(LiteAuthError::VaultLocked));
+        }
+        Ok(())
+    }
+
+    fn lock_vault_mutex(
+        &self,
+    ) -> std::result::Result<std::sync::MutexGuard<'_, VaultService>, IpcError> {
+        self.vault
+            .lock()
+            .map_err(|_| IpcError::from(LiteAuthError::SystemError("Vault state poisoned".into())))
+    }
+}
+
+fn strip_data_url_prefix(input: &str) -> &str {
+    let trimmed = input.trim();
+    if let Some((_, b64)) = trimmed.split_once(";base64,") {
+        b64.trim()
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::otp::{OtpAlgorithm, OtpType};
+    use crate::system::clipboard::InMemoryClipboardBackend;
+    use crate::vault::crypto::export_encrypted_backup;
+
+    #[test]
+    fn command_flow_add_copy_lock_and_qr_clipboard_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let cb = Arc::new(InMemoryClipboardBackend::default());
+        let state = AppState::new_with_deps(
+            VaultStorage::new(dir.path().join("vault.dat")),
+            default_key_protector(),
+            KdfParams::fast_for_test(),
+            cb.clone(),
+        )
+        .unwrap();
+
+        let status = state.get_vault_status().unwrap();
+        assert!(status.unlocked);
+
+        let added = state
+            .add_account(AddAccountInput {
+                issuer: "GitHub".into(),
+                name: "alice@example.com".into(),
+                note: "".into(),
+                secret: "JBSWY3DPEHPK3PXP".into(),
+                otp_type: OtpType::Totp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap();
+        assert_eq!(added.code.len(), 6);
+
+        // Copy OTP places unspaced digits on clipboard
+        let copied = state.copy_account_otp(&added.id).unwrap();
+        assert!(copied.copied);
+        let clip_text = cb.get_text().unwrap().unwrap();
+        assert_eq!(clip_text.len(), 6);
+        assert!(!clip_text.contains(' '));
+
+        // Parse otpauth URI while unlocked
+        let parsed = state
+            .parse_uri(
+                "otpauth://totp/Google:work%40corp.com?secret=JBSWY3DPEHPK3PXP&issuer=Google",
+            )
+            .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].issuer, "Google");
+        assert_eq!(parsed[0].name, "work@corp.com");
+
+        // Locking clears sensitive clipboard and blocks all reads/QR/snip/import operations
+        let locked = state.lock_vault().unwrap();
+        assert!(!locked.unlocked);
+        assert_eq!(cb.get_text().unwrap(), None);
+        assert!(state.list_accounts().is_err());
+        assert!(state.decode_qr_from_clipboard().is_err());
+        assert!(state.begin_screen_snip().is_err());
+        assert!(state
+            .import_backup_base64("AAAA", "pass1234", false)
+            .is_err());
+    }
+
+    #[test]
+    fn crafted_backup_with_invalid_account_is_rejected_and_cannot_brick_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let cb = Arc::new(InMemoryClipboardBackend::default());
+        let state = AppState::new_with_deps(
+            VaultStorage::new(dir.path().join("vault.dat")),
+            default_key_protector(),
+            KdfParams::fast_for_test(),
+            cb,
+        )
+        .unwrap();
+
+        // Crafted backup payload containing invalid digits=7 and invalid Base32 secret
+        let bad_payload = br#"{"schema_version":1,"accounts":[{"id":"1","issuer":"Bad","name":"user","note":"","secret":"NOT!VALID","otp_type":"totp","algorithm":"SHA1","digits":7,"period":0,"counter":0,"pinned":false,"order":0,"created_at":1,"updated_at":1}]}"#;
+        let encrypted =
+            export_encrypted_backup(bad_payload, "backup-pass-123", KdfParams::fast_for_test())
+                .unwrap();
+        let b64 = BASE64.encode(&encrypted);
+
+        assert!(state
+            .import_backup_base64(&b64, "backup-pass-123", true)
+            .is_err());
+        // Vault remains completely healthy and listable
+        assert!(state.list_accounts().unwrap().is_empty());
+    }
+}
