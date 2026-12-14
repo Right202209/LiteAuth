@@ -6,7 +6,8 @@ use zeroize::Zeroizing;
 use crate::error::{LiteAuthError, Result};
 use crate::otp::uri::{build_otpauth_uri, ParsedOtpAccount};
 use crate::otp::{
-    generate_hotp, generate_totp, normalize_base32_secret, validate_otp_params, OtpType,
+    canonicalize_base32_secret, decode_base32_secret, generate_hotp, generate_totp,
+    normalize_base32_secret, validate_otp_params, OtpType,
 };
 use crate::qr::generate_qr_svg;
 use crate::vault::crypto::{
@@ -60,6 +61,7 @@ pub struct VaultService {
     unlocked: Option<UnlockedVault>,
     cached_auth_mode: AuthMode,
     initialized: bool,
+    portable_mode: bool,
 }
 
 impl VaultService {
@@ -68,6 +70,15 @@ impl VaultService {
         protector: Box<dyn KeyProtector>,
         kdf_params: KdfParams,
     ) -> Result<Self> {
+        Self::new_with_portable_mode(storage, protector, kdf_params, false)
+    }
+
+    pub fn new_with_portable_mode(
+        storage: VaultStorage,
+        protector: Box<dyn KeyProtector>,
+        kdf_params: KdfParams,
+        portable_mode: bool,
+    ) -> Result<Self> {
         let mut service = Self {
             storage,
             protector,
@@ -75,9 +86,14 @@ impl VaultService {
             unlocked: None,
             cached_auth_mode: AuthMode::Dpapi,
             initialized: false,
+            portable_mode,
         };
         service.bootstrap()?;
         Ok(service)
+    }
+
+    pub fn is_portable_mode(&self) -> bool {
+        self.portable_mode
     }
 
     fn bootstrap(&mut self) -> Result<()> {
@@ -113,6 +129,7 @@ impl VaultService {
                 unlocked: true,
                 auth_mode: state.key.auth_mode(),
                 account_count: state.data.accounts.len(),
+                portable_mode: self.portable_mode,
                 settings: state.data.settings.clone(),
             },
             None => VaultStatus {
@@ -120,6 +137,7 @@ impl VaultService {
                 unlocked: false,
                 auth_mode: self.cached_auth_mode,
                 account_count: 0,
+                portable_mode: self.portable_mode,
                 settings: VaultSettings::default(),
             },
         }
@@ -215,13 +233,31 @@ impl VaultService {
 
     /// Lists all accounts sorted by pinned-first then `order`, with live OTP codes calculated at `now_ms`.
     pub fn list_accounts(&self, now_ms: u64) -> Result<Vec<AccountOtpView>> {
+        self.list_accounts_sorted(now_ms, false)
+    }
+
+    /// Lists all accounts with live OTP codes. When `sort_recent` is true, sorts by `last_used_at`
+    /// descending (falling back to pinned-first then manual `order`).
+    pub fn list_accounts_sorted(
+        &self,
+        now_ms: u64,
+        sort_recent: bool,
+    ) -> Result<Vec<AccountOtpView>> {
         let state = self.require_unlocked()?;
         let mut records: Vec<&AccountRecord> = state.data.accounts.iter().collect();
         records.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| a.order.cmp(&b.order))
-                .then_with(|| a.created_at.cmp(&b.created_at))
+            if sort_recent {
+                b.last_used_at
+                    .cmp(&a.last_used_at)
+                    .then_with(|| b.pinned.cmp(&a.pinned))
+                    .then_with(|| a.order.cmp(&b.order))
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+            } else {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| a.order.cmp(&b.order))
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+            }
         });
 
         let mut views = Vec::with_capacity(records.len());
@@ -229,6 +265,34 @@ impl VaultService {
             views.push(build_otp_view(rec, now_ms)?);
         }
         Ok(views)
+    }
+
+    /// Records `last_used_at` when an account's OTP code is copied and persists atomically.
+    /// Skips redundant disk writes if `last_used_at` already matches `now_ms / 1000`.
+    pub fn record_account_used(&mut self, id: &str, now_ms: u64) -> Result<()> {
+        let now_sec = now_ms / 1_000;
+        {
+            let state = self.require_unlocked()?;
+            let rec = state
+                .data
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or(LiteAuthError::AccountNotFound)?;
+            if rec.last_used_at == now_sec {
+                return Ok(());
+            }
+        }
+        let mut next_data = self.require_unlocked()?.data.clone();
+        let rec = next_data
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(LiteAuthError::AccountNotFound)?;
+        rec.last_used_at = now_sec;
+        self.persist_data(&next_data)?;
+        self.require_unlocked_mut()?.data = next_data;
+        Ok(())
     }
 
     /// Returns the raw current OTP code for a single account (for secure clipboard copy).
@@ -245,15 +309,18 @@ impl VaultService {
     }
 
     /// Adds a single validated 2FA account and persists atomically.
+    /// Rejects duplicates where both decoded secret bytes and `otp_type` match an existing account.
     pub fn add_account(&mut self, input: AddAccountInput, now_ms: u64) -> Result<AccountOtpView> {
         let created = self.add_accounts_batch(vec![input], now_ms)?;
         created
             .into_iter()
             .next()
-            .ok_or_else(|| LiteAuthError::InvalidInput("No account created".into()))
+            .ok_or(LiteAuthError::DuplicateAccount)
     }
 
     /// Adds multiple validated accounts in a single transactional, atomic vault write.
+    /// Deduplicates by `(decoded_raw_secret_bytes, otp_type)` against existing accounts and
+    /// within the incoming batch; returns `DuplicateAccount` if every incoming entry already exists.
     pub fn add_accounts_batch(
         &mut self,
         inputs: Vec<AddAccountInput>,
@@ -266,12 +333,23 @@ impl VaultService {
         }
 
         let now_sec = now_ms / 1_000;
+        let mut next_data = self.require_unlocked()?.data.clone();
+        let mut seen_fingerprints = collect_secret_fingerprints(&next_data.accounts);
+
         let mut prepared = Vec::with_capacity(inputs.len());
         for input in inputs {
-            prepared.push(validate_and_build_record(input, now_sec)?);
+            let rec = validate_and_build_record(input, now_sec)?;
+            let fp = account_secret_fingerprint(&rec.secret, rec.otp_type)?;
+            if !seen_fingerprints.insert(fp) {
+                continue;
+            }
+            prepared.push(rec);
         }
 
-        let mut next_data = self.require_unlocked()?.data.clone();
+        if prepared.is_empty() {
+            return Err(LiteAuthError::DuplicateAccount);
+        }
+
         let start_order = next_data
             .accounts
             .iter()
@@ -548,7 +626,8 @@ impl VaultService {
                 ));
             }
             validate_otp_params(acc.otp_type, acc.digits, acc.period)?;
-            let normalized_secret = normalize_base32_secret(&acc.secret)?;
+            // Use canonicalize (not min-length check) so legacy backups with shorter keys restore cleanly.
+            let normalized_secret = canonicalize_base32_secret(&acc.secret)?;
             acc.secret = (*normalized_secret).clone();
             if acc.id.trim().is_empty() || !seen_ids.insert(acc.id.clone()) {
                 acc.id = uuid::Uuid::new_v4().to_string();
@@ -566,6 +645,7 @@ impl VaultService {
         } else {
             let mut existing_ids: HashSet<String> =
                 next_data.accounts.iter().map(|a| a.id.clone()).collect();
+            let mut seen_fingerprints = collect_secret_fingerprints(&next_data.accounts);
             let mut next_order = next_data
                 .accounts
                 .iter()
@@ -575,12 +655,8 @@ impl VaultService {
             let mut count = 0;
 
             for mut acc in validated_accounts {
-                let is_dup = next_data.accounts.iter().any(|existing| {
-                    existing.secret == acc.secret
-                        && existing.issuer == acc.issuer
-                        && existing.name == acc.name
-                });
-                if is_dup {
+                let fp = account_secret_fingerprint(&acc.secret, acc.otp_type)?;
+                if !seen_fingerprints.insert(fp) {
                     continue;
                 }
                 if existing_ids.contains(&acc.id) || acc.id.is_empty() {
@@ -668,9 +744,42 @@ fn validate_and_build_record(input: AddAccountInput, now_sec: u64) -> Result<Acc
         counter: input.counter,
         pinned: false,
         order: 0,
+        last_used_at: 0,
         created_at: now_sec,
         updated_at: now_sec,
     })
+}
+
+/// Computes a non-reversible SHA-256 fingerprint over `(otp_type, decoded_raw_secret_bytes)`
+/// so deduplication handles equivalent Base32 encodings without holding duplicate raw secrets in sets.
+fn account_secret_fingerprint(secret: &str, otp_type: OtpType) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    let raw_bytes = decode_base32_secret(secret)?;
+    let type_tag: u8 = match otp_type {
+        OtpType::Totp => 1,
+        OtpType::Hotp => 2,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update([type_tag]);
+    hasher.update(raw_bytes.as_slice());
+    let digest = hasher.finalize_reset();
+    // Overwrite internal 64-byte SHA-256 block buffer before dropping hasher
+    hasher.update([0u8; 64]);
+    let _ = hasher.finalize_reset();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+fn collect_secret_fingerprints(accounts: &[AccountRecord]) -> HashSet<[u8; 32]> {
+    let mut set = HashSet::with_capacity(accounts.len());
+    for rec in accounts {
+        if let Ok(fp) = account_secret_fingerprint(&rec.secret, rec.otp_type) {
+            set.insert(fp);
+        }
+    }
+    set
 }
 
 fn sanitize_text(raw: &str, max_len: usize, field_name: &str) -> Result<String> {
@@ -712,6 +821,7 @@ fn build_otp_view(rec: &AccountRecord, now_ms: u64) -> Result<AccountOtpView> {
         counter: rec.counter,
         pinned: rec.pinned,
         order: rec.order,
+        last_used_at: rec.last_used_at,
         created_at: rec.created_at,
         updated_at: rec.updated_at,
         code,
@@ -885,5 +995,74 @@ mod tests {
             .unwrap();
         assert_eq!(count, 2);
         assert_eq!(svc.list_accounts(now_ms).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn deduplicates_accounts_by_secret_and_otp_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = 1_700_000_000_000;
+        let mut svc = make_service(&dir);
+
+        svc.add_account(sample_input("alice"), now_ms).unwrap();
+
+        // Same secret with spaces/lowercase/padding and same otp_type (Totp) -> rejected
+        let mut dup = sample_input("alice-dup");
+        dup.secret = "jbsw y3dp-ehpk 3pxp====".into();
+        assert!(matches!(
+            svc.add_account(dup, now_ms),
+            Err(LiteAuthError::DuplicateAccount)
+        ));
+
+        // Same secret with DIFFERENT otp_type (Hotp) -> allowed
+        let mut hotp_same_secret = sample_input("alice-hotp");
+        hotp_same_secret.otp_type = OtpType::Hotp;
+        svc.add_account(hotp_same_secret, now_ms).unwrap();
+
+        // Batch with 1 duplicate and 1 unique -> skips duplicate, inserts unique
+        let mut unique = sample_input("bob");
+        unique.secret = "KRSXG5CTMVRXEZLU".into();
+        let created = svc
+            .add_accounts_batch(vec![sample_input("dup-again"), unique], now_ms)
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].name, "bob");
+        assert_eq!(svc.list_accounts(now_ms).unwrap().len(), 3);
+
+        // Batch with ONLY duplicates -> DuplicateAccount error
+        assert!(matches!(
+            svc.add_accounts_batch(vec![sample_input("dup-only")], now_ms),
+            Err(LiteAuthError::DuplicateAccount)
+        ));
+    }
+
+    #[test]
+    fn records_last_used_at_and_sorts_recent_first_for_popup() {
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = 1_700_000_000_000;
+        let mut svc = make_service(&dir);
+
+        let a1 = svc.add_account(sample_input("first"), now_ms).unwrap();
+        let mut second_in = sample_input("second");
+        second_in.secret = "KRSXG5CTMVRXEZLU".into();
+        let a2 = svc.add_account(second_in, now_ms).unwrap();
+
+        // Mark second account used later -> appears first when sort_recent = true
+        svc.record_account_used(&a2.id, now_ms + 50_000).unwrap();
+
+        let manual = svc.list_accounts_sorted(now_ms + 60_000, false).unwrap();
+        assert_eq!(manual[0].id, a1.id);
+        assert_eq!(manual[1].id, a2.id);
+
+        let recent = svc.list_accounts_sorted(now_ms + 60_000, true).unwrap();
+        assert_eq!(recent[0].id, a2.id);
+        assert_eq!(recent[0].last_used_at, (now_ms + 50_000) / 1_000);
+        assert_eq!(recent[1].id, a1.id);
+        assert_eq!(recent[1].last_used_at, 0);
+
+        // Verify persistence across restart
+        let svc2 = make_service(&dir);
+        let restored = svc2.list_accounts_sorted(now_ms + 60_000, true).unwrap();
+        assert_eq!(restored[0].id, a2.id);
+        assert_eq!(restored[0].last_used_at, (now_ms + 50_000) / 1_000);
     }
 }

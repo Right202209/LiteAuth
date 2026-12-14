@@ -16,6 +16,7 @@ const baseAccount: AccountOtpView = {
   counter: 0,
   pinned: false,
   order: 0,
+  last_used_at: 0,
   created_at: 1,
   updated_at: 1,
   code: '482910',

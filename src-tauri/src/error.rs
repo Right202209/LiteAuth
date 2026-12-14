@@ -7,6 +7,9 @@ use thiserror::Error;
 pub enum ErrorCode {
     InvalidInput,
     InvalidSecret,
+    InvalidSecretChars,
+    SecretTooShort,
+    DuplicateAccount,
     InvalidUri,
     InvalidMigrationData,
     QrDecodeFailed,
@@ -28,6 +31,15 @@ pub enum LiteAuthError {
 
     #[error("Invalid Base32 secret")]
     InvalidSecret,
+
+    #[error("Secret contains invalid Base32 characters (only A-Z and 2-7 are allowed)")]
+    InvalidSecretChars,
+
+    #[error("Secret is too short (at least 16 Base32 characters / 80 bits required)")]
+    SecretTooShort,
+
+    #[error("This secret has already been added")]
+    DuplicateAccount,
 
     #[error("Invalid otpauth URI: {0}")]
     InvalidUri(String),
@@ -71,6 +83,9 @@ impl LiteAuthError {
         match self {
             Self::InvalidInput(_) => ErrorCode::InvalidInput,
             Self::InvalidSecret => ErrorCode::InvalidSecret,
+            Self::InvalidSecretChars => ErrorCode::InvalidSecretChars,
+            Self::SecretTooShort => ErrorCode::SecretTooShort,
+            Self::DuplicateAccount => ErrorCode::DuplicateAccount,
             Self::InvalidUri(_) => ErrorCode::InvalidUri,
             Self::InvalidMigrationData(_) => ErrorCode::InvalidMigrationData,
             Self::QrDecodeFailed(_) => ErrorCode::QrDecodeFailed,

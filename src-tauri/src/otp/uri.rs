@@ -147,7 +147,7 @@ pub fn parse_otpauth_uri(raw_uri: &str) -> Result<ParsedOtpAccount> {
 /// Builds a standard `otpauth://` URI suitable for QR code export to other authenticators.
 pub fn build_otpauth_uri(account: &ParsedOtpAccount) -> Result<Zeroizing<String>> {
     validate_otp_params(account.otp_type, account.digits, account.period)?;
-    let normalized_secret = normalize_base32_secret(&account.secret)?;
+    let normalized_secret = crate::otp::canonicalize_base32_secret(&account.secret)?;
 
     let host = match account.otp_type {
         OtpType::Totp => "totp",

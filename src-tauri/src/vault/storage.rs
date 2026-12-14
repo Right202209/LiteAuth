@@ -9,6 +9,54 @@ use crate::error::{LiteAuthError, Result};
 use crate::vault::crypto::VaultEnvelope;
 use crate::vault::model::{VaultData, CURRENT_SCHEMA_VERSION};
 
+/// Resolved runtime storage paths for standard or portable mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+    pub vault_path: PathBuf,
+    pub prefs_path: PathBuf,
+    pub portable_mode: bool,
+}
+
+/// Resolves application storage paths, automatically enabling Portable mode when either
+/// `portable.flag` (file) or `data/` (directory) exists beside the executable.
+pub fn resolve_app_paths(
+    exe_dir: Option<&Path>,
+    default_config_dir: Option<&Path>,
+) -> Result<AppPaths> {
+    if let Some(dir) = exe_dir {
+        let portable_flag = dir.join("portable.flag");
+        let portable_data = dir.join("data");
+        if portable_flag.is_file() || portable_data.is_dir() {
+            return Ok(AppPaths {
+                vault_path: portable_data.join("vault.dat"),
+                prefs_path: portable_data.join("prefs.json"),
+                data_dir: portable_data,
+                portable_mode: true,
+            });
+        }
+    }
+
+    let config_dir = default_config_dir
+        .ok_or_else(|| LiteAuthError::IoError("Cannot determine application data dir".into()))?;
+    let data_dir = config_dir.join("LiteAuth");
+    Ok(AppPaths {
+        vault_path: data_dir.join("vault.dat"),
+        prefs_path: data_dir.join("prefs.json"),
+        data_dir,
+        portable_mode: false,
+    })
+}
+
+/// Resolves default runtime paths using the running executable's directory and OS config directory.
+pub fn detect_runtime_paths() -> Result<AppPaths> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let config_dir = BaseDirs::new().map(|b| b.config_dir().to_path_buf());
+    resolve_app_paths(exe_dir.as_deref(), config_dir.as_deref())
+}
+
 /// Manages atomic persistence (`tmp -> fsync -> rename`) and verified `.bak` rollback.
 #[derive(Debug, Clone)]
 pub struct VaultStorage {
@@ -25,12 +73,9 @@ impl VaultStorage {
         }
     }
 
-    /// Resolves `%APPDATA%\LiteAuth\vault.dat` on Windows (or platform config dir fallback).
+    /// Resolves `%APPDATA%\LiteAuth\vault.dat` (or portable `<exe_dir>\data\vault.dat`).
     pub fn default_path() -> Result<PathBuf> {
-        let base = BaseDirs::new().ok_or_else(|| {
-            LiteAuthError::IoError("Cannot determine application data dir".into())
-        })?;
-        Ok(base.config_dir().join("LiteAuth").join("vault.dat"))
+        Ok(detect_runtime_paths()?.vault_path)
     }
 
     pub fn vault_path(&self) -> &Path {
@@ -190,7 +235,7 @@ fn backup_path_for(vault_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<()> {
     let parent = target
         .parent()
         .ok_or_else(|| LiteAuthError::IoError("Invalid target path".into()))?;
@@ -320,5 +365,39 @@ mod tests {
             parse_and_migrate_vault(future_json),
             Err(LiteAuthError::UnsupportedSchemaVersion(999))
         ));
+    }
+
+    #[test]
+    fn portable_mode_detected_from_flag_or_data_directory() {
+        let exe_dir = tempfile::tempdir().unwrap();
+        let cfg_dir = tempfile::tempdir().unwrap();
+
+        // Standard mode by default
+        let standard = resolve_app_paths(Some(exe_dir.path()), Some(cfg_dir.path())).unwrap();
+        assert!(!standard.portable_mode);
+        assert_eq!(
+            standard.vault_path,
+            cfg_dir.path().join("LiteAuth").join("vault.dat")
+        );
+
+        // portable.flag enables portable mode
+        fs::write(exe_dir.path().join("portable.flag"), b"").unwrap();
+        let by_flag = resolve_app_paths(Some(exe_dir.path()), Some(cfg_dir.path())).unwrap();
+        assert!(by_flag.portable_mode);
+        assert_eq!(
+            by_flag.vault_path,
+            exe_dir.path().join("data").join("vault.dat")
+        );
+        assert_eq!(
+            by_flag.prefs_path,
+            exe_dir.path().join("data").join("prefs.json")
+        );
+
+        // Remove flag and create `data/` dir -> still portable mode
+        fs::remove_file(exe_dir.path().join("portable.flag")).unwrap();
+        fs::create_dir(exe_dir.path().join("data")).unwrap();
+        let by_dir = resolve_app_paths(Some(exe_dir.path()), Some(cfg_dir.path())).unwrap();
+        assert!(by_dir.portable_mode);
+        assert_eq!(by_dir.data_dir, exe_dir.path().join("data"));
     }
 }

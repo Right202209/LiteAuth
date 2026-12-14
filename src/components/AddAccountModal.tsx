@@ -6,7 +6,12 @@ import type {
   ParsedAccountPreview,
 } from '../types/otp';
 import type { AddMode } from './FabMenu';
-import { formatAccountTitle, formatIpcError, normalizeSecretPreview } from '../utils/format';
+import {
+  formatAccountTitle,
+  formatIpcError,
+  normalizeSecretPreview,
+  validateBase32SecretInput,
+} from '../utils/format';
 import { CloseIcon } from './Icons';
 
 interface AddAccountModalProps {
@@ -84,11 +89,12 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
       setError('请填写自定义账号名称');
       return;
     }
-    const cleanSecret = normalizeSecretPreview(secret);
-    if (!cleanSecret) {
-      setError('请填写有效的 Base32 密钥');
+    const secretErr = validateBase32SecretInput(secret);
+    if (secretErr) {
+      setError(secretErr);
       return;
     }
+    const cleanSecret = normalizeSecretPreview(secret);
 
     setSubmitting(true);
     try {

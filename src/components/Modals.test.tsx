@@ -140,6 +140,36 @@ describe('AddAccountModal', () => {
     expect(screen.getByDisplayValue('ops@example.com')).toBeInTheDocument();
     expect(screen.getByDisplayValue('JBSWY3DPEHPK3PXP')).toBeInTheDocument();
   });
+
+  it('shows specific validation messages for invalid Base32 characters vs short secrets', async () => {
+    const user = userEvent.setup();
+    const onAddSingle = vi.fn().mockResolvedValue(undefined);
+    render(
+      <AddAccountModal
+        initialMode="manual"
+        onClose={vi.fn()}
+        onAddSingle={onAddSingle}
+        onAddBatch={vi.fn()}
+        onParseUri={vi.fn()}
+        onDecodeQrImage={vi.fn()}
+        onDecodeClipboardQr={vi.fn()}
+        onImportBackup={vi.fn()}
+      />,
+    );
+
+    await user.type(screen.getByLabelText('账号名称 / 别名 *'), 'alice');
+    await user.type(screen.getByLabelText('Base32 密钥 *'), 'BAD!1089SECRETAA');
+    await user.click(screen.getByRole('button', { name: '保存账号' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('非法字符');
+    expect(onAddSingle).not.toHaveBeenCalled();
+
+    const secretInput = screen.getByLabelText('Base32 密钥 *');
+    await user.clear(secretInput);
+    await user.type(secretInput, 'JBSWY3DP');
+    await user.click(screen.getByRole('button', { name: '保存账号' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('密钥太短');
+    expect(onAddSingle).not.toHaveBeenCalled();
+  });
 });
 
 describe('SettingsModal', () => {
@@ -202,6 +232,40 @@ describe('SettingsModal', () => {
     await user.type(screen.getByLabelText('当前主密码'), 'abc12345');
     await user.click(screen.getByRole('button', { name: '关闭主密码' }));
     expect(onRemoveMasterPassword).toHaveBeenCalledWith('abc12345');
+  });
+
+  it('displays portable mode banner, disables autostart, and toggles popup preferences', async () => {
+    const user = userEvent.setup();
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsModal
+        settings={DEFAULT_SETTINGS}
+        authMode="dpapi"
+        portableMode
+        onClose={vi.fn()}
+        onSaveSettings={onSaveSettings}
+        onSetMasterPassword={vi.fn()}
+        onRemoveMasterPassword={vi.fn()}
+        onExportBackup={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('note')).toHaveTextContent('便携模式（Portable）已启用');
+    expect(screen.getByRole('note')).toHaveTextContent('DPAPI');
+    expect(screen.getByLabelText(/开机自动静默启动至托盘/)).toBeDisabled();
+
+    await user.click(screen.getByLabelText('浮窗优先显示最近使用账号'));
+    await user.click(screen.getByLabelText('互换托盘左右键（左键弹出快捷浮窗）'));
+    await user.click(screen.getByRole('button', { name: '保存设置' }));
+
+    expect(onSaveSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        popup_sort_recent: true,
+        tray_swap_clicks: true,
+      }),
+    );
   });
 });
 

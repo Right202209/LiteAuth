@@ -34,6 +34,8 @@ pub struct VaultSettings {
     pub lock_on_windows_lock: bool,
     pub privacy_mask: bool,
     pub anti_screen_capture: bool,
+    pub popup_sort_recent: bool,
+    pub tray_swap_clicks: bool,
 }
 
 impl Default for VaultSettings {
@@ -49,6 +51,8 @@ impl Default for VaultSettings {
             lock_on_windows_lock: true,
             privacy_mask: false,
             anti_screen_capture: false,
+            popup_sort_recent: false,
+            tray_swap_clicks: false,
         }
     }
 }
@@ -80,6 +84,9 @@ pub struct AccountRecord {
     pub pinned: bool,
     #[zeroize(skip)]
     pub order: i64,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub last_used_at: u64,
     #[zeroize(skip)]
     pub created_at: u64,
     #[zeroize(skip)]
@@ -138,6 +145,7 @@ pub struct AccountOtpView {
     pub counter: u64,
     pub pinned: bool,
     pub order: i64,
+    pub last_used_at: u64,
     pub created_at: u64,
     pub updated_at: u64,
     pub code: String,
@@ -226,6 +234,7 @@ pub struct VaultStatus {
     pub unlocked: bool,
     pub auth_mode: AuthMode,
     pub account_count: usize,
+    pub portable_mode: bool,
     pub settings: VaultSettings,
 }
 

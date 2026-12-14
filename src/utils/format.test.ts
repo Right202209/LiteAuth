@@ -6,6 +6,8 @@ import {
   formatIpcError,
   formatOtpCode,
   normalizeSecretPreview,
+  sortAccountsForPopup,
+  validateBase32SecretInput,
 } from './format';
 
 describe('formatOtpCode', () => {
@@ -47,6 +49,7 @@ describe('filterAccounts', () => {
       counter: 0,
       pinned: false,
       order: 0,
+      last_used_at: 100,
       created_at: 1,
       updated_at: 1,
       code: '482910',
@@ -66,6 +69,7 @@ describe('filterAccounts', () => {
       counter: 0,
       pinned: false,
       order: 1,
+      last_used_at: 500,
       created_at: 2,
       updated_at: 2,
       code: '114829',
@@ -82,15 +86,29 @@ describe('filterAccounts', () => {
     expect(filterAccounts(sample, '线上')).toHaveLength(1);
     expect(filterAccounts(sample, 'nonexistent')).toHaveLength(0);
   });
+
+  it('sorts popup accounts by manual order or recently used', () => {
+    expect(sortAccountsForPopup(sample, false).map((a) => a.id)).toEqual(['1', '2']);
+    expect(sortAccountsForPopup(sample, true).map((a) => a.id)).toEqual(['2', '1']);
+  });
 });
 
-describe('normalizeSecretPreview & formatIpcError', () => {
+describe('normalizeSecretPreview, validateBase32SecretInput & formatIpcError', () => {
   it('strips spaces/hyphens and uppercases Base32 preview', () => {
     expect(normalizeSecretPreview(' jbsw-y3dp ehpk 3pxp ')).toBe('JBSWY3DPEHPK3PXP');
   });
 
+  it('distinguishes illegal Base32 characters from short secrets', () => {
+    expect(validateBase32SecretInput('JBSW Y3DP-EHPK 3PXP==')).toBeNull();
+    expect(validateBase32SecretInput('INVALID!0189AAAA')).toContain('非法字符');
+    expect(validateBase32SecretInput('JBSWY3DP')).toContain('密钥太短');
+  });
+
   it('maps structured IPC error codes to safe localized messages', () => {
     expect(formatIpcError({ code: 'INVALID_SECRET', message: 'raw' })).toContain('Base32');
+    expect(formatIpcError({ code: 'INVALID_SECRET_CHARS', message: 'raw' })).toContain('非法字符');
+    expect(formatIpcError({ code: 'SECRET_TOO_SHORT', message: 'raw' })).toContain('密钥太短');
+    expect(formatIpcError({ code: 'DUPLICATE_ACCOUNT', message: 'raw' })).toContain('已经添加过');
     expect(formatIpcError({ code: 'WRONG_PASSWORD', message: 'raw' })).toContain('密码错误');
     expect(formatIpcError(new Error('network disabled'))).toBe('network disabled');
   });

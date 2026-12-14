@@ -24,6 +24,7 @@ function createMockApi(initialAccounts: AccountOtpView[] = [], locked = false): 
         unlocked,
         auth_mode: authMode,
         account_count: accounts.length,
+        portable_mode: false,
         settings: { ...settings },
       };
     },
@@ -41,6 +42,9 @@ function createMockApi(initialAccounts: AccountOtpView[] = [], locked = false): 
     async listAccounts() {
       return [...accounts].sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.order - b.order);
     },
+    async listQuickAccounts() {
+      return this.listAccounts();
+    },
     async addAccount(input: AddAccountInput) {
       const created: AccountOtpView = {
         id: `acc-${accounts.length + 1}`,
@@ -54,6 +58,7 @@ function createMockApi(initialAccounts: AccountOtpView[] = [], locked = false): 
         counter: input.counter,
         pinned: false,
         order: accounts.length,
+        last_used_at: 0,
         created_at: 100,
         updated_at: 100,
         code: input.digits === 8 ? '12345678' : '482910',
@@ -165,6 +170,15 @@ function createMockApi(initialAccounts: AccountOtpView[] = [], locked = false): 
     async hideWindow() {
       return;
     },
+    async hideQuickPopup() {
+      return;
+    },
+    async openMainWindow() {
+      return;
+    },
+    async quitApp() {
+      return;
+    },
     async exportBackupBase64() {
       return btoa('{"mock":true}');
     },
@@ -232,6 +246,7 @@ describe('LiteAuth App flows', () => {
         counter: 0,
         pinned: false,
         order: 0,
+        last_used_at: 0,
         created_at: 1,
         updated_at: 1,
         code: '905317',
@@ -264,6 +279,7 @@ describe('LiteAuth App flows', () => {
         counter: 0,
         pinned: false,
         order: 0,
+        last_used_at: 0,
         created_at: 1,
         updated_at: 1,
         code: '482910',
@@ -283,6 +299,7 @@ describe('LiteAuth App flows', () => {
         counter: 0,
         pinned: false,
         order: 1,
+        last_used_at: 0,
         created_at: 2,
         updated_at: 2,
         code: '114829',
@@ -352,6 +369,7 @@ describe('LiteAuth App flows', () => {
           counter: 0,
           pinned: false,
           order: 0,
+          last_used_at: 0,
           created_at: 1,
           updated_at: 1,
           code: '482910',
@@ -405,6 +423,7 @@ describe('LiteAuth App flows', () => {
         counter: 0,
         pinned: false,
         order: 0,
+        last_used_at: 0,
         created_at: 1,
         updated_at: 1,
         code: '111111',
@@ -424,6 +443,7 @@ describe('LiteAuth App flows', () => {
         counter: 0,
         pinned: false,
         order: 1,
+        last_used_at: 0,
         created_at: 2,
         updated_at: 2,
         code: '222222',

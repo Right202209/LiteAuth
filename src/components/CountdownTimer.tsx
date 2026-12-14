@@ -5,6 +5,7 @@ interface CountdownTimerProps {
   progress: number;
   remainingSeconds: number;
   isExpiring: boolean;
+  size?: number;
 }
 
 /**
@@ -15,10 +16,10 @@ export const CountdownTimer: React.FC<CountdownTimerProps> = ({
   progress,
   remainingSeconds,
   isExpiring,
+  size = 26,
 }) => {
   const clamped = Math.max(0, Math.min(1, progress));
-  const size = 26;
-  const radius = 11;
+  const radius = Math.max(4, size / 2 - 2);
   const cx = size / 2;
   const cy = size / 2;
 

@@ -6,6 +6,7 @@ import { CloseIcon } from './Icons';
 interface SettingsModalProps {
   settings: VaultSettings;
   authMode: AuthMode;
+  portableMode?: boolean;
   onClose: () => void;
   onSaveSettings: (settings: VaultSettings) => Promise<void>;
   onSetMasterPassword: (currentPassword: string | null, newPassword: string) => Promise<void>;
@@ -17,6 +18,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   authMode,
+  portableMode = false,
   onClose,
   onSaveSettings,
   onSetMasterPassword,
@@ -130,8 +132,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
+          {portableMode && (
+            <div className="info-box portable-banner" role="note">
+              <strong>便携模式（Portable）已启用</strong>：数据保存在程序同级 <code>data/</code> 目录，默认不写入系统开机自启注册表。
+              {authMode === 'dpapi' &&
+                ' 当前为 Windows DPAPI 本机绑定加密，如需跨电脑携带使用请先开启主密码保护。'}
+            </div>
+          )}
+
           <section className="settings-section">
-            <h3 className="settings-section-title">外观与窗口</h3>
+            <h3 className="settings-section-title">外观、托盘与快捷浮窗</h3>
             <div className="field">
               <label htmlFor="set-theme">主题模式</label>
               <select
@@ -153,10 +163,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             </label>
             <label className="checkbox-row">
-              <span>开机自启动</span>
+              <span>浮窗优先显示最近使用账号</span>
               <input
                 type="checkbox"
-                checked={draft.autostart}
+                checked={draft.popup_sort_recent}
+                onChange={(e) => setDraft({ ...draft, popup_sort_recent: e.target.checked })}
+              />
+            </label>
+            <label className="checkbox-row">
+              <span>互换托盘左右键（左键弹出快捷浮窗）</span>
+              <input
+                type="checkbox"
+                checked={draft.tray_swap_clicks}
+                onChange={(e) => setDraft({ ...draft, tray_swap_clicks: e.target.checked })}
+              />
+            </label>
+            <label className="checkbox-row">
+              <span>开机自动静默启动至托盘{portableMode ? '（便携模式不可用）' : ''}</span>
+              <input
+                type="checkbox"
+                disabled={portableMode}
+                checked={!portableMode && draft.autostart}
                 onChange={(e) => setDraft({ ...draft, autostart: e.target.checked })}
               />
             </label>

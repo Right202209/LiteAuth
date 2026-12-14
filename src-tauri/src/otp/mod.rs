@@ -77,56 +77,72 @@ pub fn validate_otp_params(otp_type: OtpType, digits: u8, period: u32) -> Result
     Ok(())
 }
 
+/// Minimum unpadded Base32 secret length accepted for new accounts (16 chars = 80 bits).
+pub const MIN_BASE32_SECRET_CHARS: usize = 16;
+
 /// Maximum raw Base32 secret length accepted from user or import input.
 pub const MAX_BASE32_SECRET_LEN: usize = 512;
 
-/// Normalizes a user-supplied Base32 secret: strips whitespace and hyphens,
-/// converts to uppercase, strips trailing '=' padding, and validates strict Base32 decoding.
-pub fn normalize_base32_secret(raw: &str) -> Result<Zeroizing<String>> {
+fn is_valid_base32_char(ch: char) -> bool {
+    ch.is_ascii_uppercase() || ('2'..='7').contains(&ch)
+}
+
+fn clean_base32_input(raw: &str) -> Result<Zeroizing<String>> {
     if raw.len() > MAX_BASE32_SECRET_LEN {
         return Err(LiteAuthError::InvalidSecret);
     }
-    let cleaned = Zeroizing::new(
-        raw.chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .map(|c| c.to_ascii_uppercase())
-            .collect::<String>(),
-    );
-    let unpadded = cleaned.trim_end_matches('=');
-
-    if unpadded.is_empty() {
+    let mut cleaned = Zeroizing::new(String::with_capacity(raw.len()));
+    for ch in raw.chars() {
+        if !ch.is_whitespace() && ch != '-' {
+            cleaned.push(ch.to_ascii_uppercase());
+        }
+    }
+    while cleaned.ends_with('=') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
         return Err(LiteAuthError::InvalidSecret);
+    }
+    if !cleaned.chars().all(is_valid_base32_char) {
+        return Err(LiteAuthError::InvalidSecretChars);
+    }
+    Ok(cleaned)
+}
+
+/// Canonicalizes a Base32 secret without enforcing minimum new-account length.
+/// Used for exporting URIs and restoring legacy backups that may contain shorter keys.
+pub fn canonicalize_base32_secret(raw: &str) -> Result<Zeroizing<String>> {
+    let cleaned = clean_base32_input(raw)?;
+    let decoded = decode_base32_secret(&cleaned)?;
+    if decoded.is_empty() {
+        return Err(LiteAuthError::InvalidSecret);
+    }
+    Ok(cleaned)
+}
+
+/// Normalizes a user-supplied Base32 secret for new accounts: strips whitespace and hyphens,
+/// converts to uppercase, strips trailing '=' padding, distinguishes illegal characters
+/// from short keys (< 16 Base32 chars / 80 bits), and validates strict Base32 decoding.
+pub fn normalize_base32_secret(raw: &str) -> Result<Zeroizing<String>> {
+    let cleaned = clean_base32_input(raw)?;
+    if cleaned.len() < MIN_BASE32_SECRET_CHARS {
+        return Err(LiteAuthError::SecretTooShort);
     }
 
     // Validate that it cleanly decodes as Base32 (RFC 4648) with non-empty key bytes.
-    let decoded = decode_base32_secret(unpadded)?;
+    let decoded = decode_base32_secret(&cleaned)?;
     if decoded.is_empty() {
         return Err(LiteAuthError::InvalidSecret);
     }
 
-    Ok(Zeroizing::new(unpadded.to_string()))
+    Ok(cleaned)
 }
 
 /// Decodes a Base32 string (with or without '=' padding) into zeroized key bytes.
 pub fn decode_base32_secret(secret: &str) -> Result<Zeroizing<Vec<u8>>> {
-    if secret.len() > MAX_BASE32_SECRET_LEN {
-        return Err(LiteAuthError::InvalidSecret);
-    }
-    let cleaned = Zeroizing::new(
-        secret
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .map(|c| c.to_ascii_uppercase())
-            .collect::<String>(),
-    );
-    let unpadded = cleaned.trim_end_matches('=');
-
-    if unpadded.is_empty() {
-        return Err(LiteAuthError::InvalidSecret);
-    }
-
+    let cleaned = clean_base32_input(secret)?;
     let bytes = BASE32_NOPAD
-        .decode(unpadded.as_bytes())
+        .decode(cleaned.as_bytes())
         .map_err(|_| LiteAuthError::InvalidSecret)?;
     if bytes.is_empty() {
         return Err(LiteAuthError::InvalidSecret);
@@ -331,9 +347,40 @@ mod tests {
         let normalized = normalize_base32_secret(" jbsw y3dp-ehpk 3pxp== ").unwrap();
         assert_eq!(normalized.as_str(), "JBSWY3DPEHPK3PXP");
 
-        assert!(normalize_base32_secret("").is_err());
-        assert!(normalize_base32_secret("   ").is_err());
-        assert!(normalize_base32_secret("INVALID!0189").is_err());
+        assert!(matches!(
+            normalize_base32_secret(""),
+            Err(LiteAuthError::InvalidSecret)
+        ));
+        assert!(matches!(
+            normalize_base32_secret("   "),
+            Err(LiteAuthError::InvalidSecret)
+        ));
+        assert!(matches!(
+            normalize_base32_secret("INVALID!0189AAAA"),
+            Err(LiteAuthError::InvalidSecretChars)
+        ));
+        // Embedded '=' is illegal
+        assert!(matches!(
+            normalize_base32_secret("JBSWY3DP=EHPK3PXP"),
+            Err(LiteAuthError::InvalidSecretChars)
+        ));
+        // Valid Base32 chars but shorter than 16 chars (80 bits)
+        assert!(matches!(
+            normalize_base32_secret("JBSWY3DP"),
+            Err(LiteAuthError::SecretTooShort)
+        ));
+        // Short after stripping trailing '=' padding
+        assert!(matches!(
+            normalize_base32_secret("JBSWY3DP========"),
+            Err(LiteAuthError::SecretTooShort)
+        ));
+        // Legacy canonicalization still supports exporting/restoring shorter valid Base32 secrets
+        assert_eq!(
+            canonicalize_base32_secret("jbsw-y3dp====")
+                .unwrap()
+                .as_str(),
+            "JBSWY3DP"
+        );
     }
 
     #[test]

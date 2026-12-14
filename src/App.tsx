@@ -44,6 +44,7 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     unlocked: false,
     auth_mode: 'dpapi',
     account_count: 0,
+    portable_mode: false,
     settings: DEFAULT_SETTINGS,
   });
   const [loading, setLoading] = useState(true);
@@ -71,6 +72,11 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const refreshSeqRef = useRef(0);
+  const unlockedRef = useRef(false);
+  unlockedRef.current = status.unlocked;
+
+  const isVaultLockedError = (err: unknown): boolean =>
+    Boolean(err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'VAULT_LOCKED');
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -92,6 +98,7 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   }, []);
 
   const resetUiOnLock = useCallback(() => {
+    refreshSeqRef.current += 1;
     setAccounts([]);
     setEditModal(null);
     setAddModal(null);
@@ -113,28 +120,52 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
       }
     } catch (err) {
       if (seq === refreshSeqRef.current) {
-        showToast(formatIpcError(err));
+        if (isVaultLockedError(err)) {
+          setStatus((prev) => ({ ...prev, unlocked: false }));
+          resetUiOnLock();
+        } else {
+          showToast(formatIpcError(err));
+        }
       }
     }
-  }, [api, showToast]);
+  }, [api, resetUiOnLock, showToast]);
+
+  const syncVaultState = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
+    try {
+      const st = await api.getVaultStatus();
+      if (seq !== refreshSeqRef.current) {
+        return;
+      }
+      setStatus(st);
+      if (st.unlocked) {
+        const list = await api.listAccounts();
+        if (seq === refreshSeqRef.current) {
+          setAccounts(list);
+        }
+      } else {
+        resetUiOnLock();
+      }
+    } catch (err) {
+      if (seq === refreshSeqRef.current) {
+        if (isVaultLockedError(err)) {
+          setStatus((prev) => ({ ...prev, unlocked: false }));
+          resetUiOnLock();
+        } else {
+          showToast(formatIpcError(err));
+        }
+      }
+    }
+  }, [api, resetUiOnLock, showToast]);
 
   const loadInitialState = useCallback(async () => {
     setLoading(true);
     try {
-      const st = await api.getVaultStatus();
-      setStatus(st);
-      if (st.unlocked) {
-        const list = await api.listAccounts();
-        setAccounts(list);
-      } else {
-        setAccounts([]);
-      }
-    } catch (err) {
-      showToast(formatIpcError(err));
+      await syncVaultState();
     } finally {
       setLoading(false);
     }
-  }, [api, showToast]);
+  }, [syncVaultState]);
 
   useEffect(() => {
     void loadInitialState();
@@ -151,29 +182,54 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     }
   }, [api, resetUiOnLock, showToast]);
 
-  // Listen to backend tray/auto-lock events when running inside Tauri (StrictMode-safe)
+  // Listen to backend tray/auto-lock/cross-window sync events when running inside Tauri (StrictMode-safe)
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | undefined;
+    const unlisteners: Array<() => void> = [];
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
       void import('@tauri-apps/api/event').then(({ listen }) => {
-        void listen('vault-locked', () => {
+        const register = <T,>(eventName: string, handler: (payload: T) => void) => {
+          void listen<T>(eventName, (ev) => handler(ev.payload)).then((fn) => {
+            if (active) {
+              unlisteners.push(fn);
+            } else {
+              fn();
+            }
+          });
+        };
+
+        register<void>('vault-locked', () => {
           setStatus((prev) => ({ ...prev, unlocked: false }));
           resetUiOnLock();
-        }).then((fn) => {
-          if (active) {
-            unlisten = fn;
-          } else {
-            fn();
+        });
+
+        register<void>('vault-unlocked', () => {
+          void syncVaultState();
+        });
+
+        register<void>('vault-updated', () => {
+          void syncVaultState();
+        });
+
+        register<string>('main-window-action', (action) => {
+          if (!unlockedRef.current) {
+            return;
+          }
+          if (action === 'add') {
+            setSettingsOpen(false);
+            setAddModal({ mode: 'manual' });
+          } else if (action === 'settings') {
+            setAddModal(null);
+            setSettingsOpen(true);
           }
         });
       });
     }
     return () => {
       active = false;
-      unlisten?.();
+      unlisteners.forEach((fn) => fn());
     };
-  }, [resetUiOnLock]);
+  }, [syncVaultState, resetUiOnLock]);
 
   useTheme(status.settings.theme);
 
@@ -682,6 +738,7 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
         <SettingsModal
           settings={status.settings}
           authMode={status.auth_mode}
+          portableMode={status.portable_mode}
           onClose={() => setSettingsOpen(false)}
           onSaveSettings={handleSaveSettings}
           onSetMasterPassword={handleSetMasterPassword}

@@ -1,7 +1,9 @@
 #[cfg(windows)]
 pub mod tauri_commands;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use data_encoding::BASE64;
 use serde::Serialize;
@@ -15,13 +17,15 @@ use crate::qr::{
     decode_qr_from_rgba, parse_qr_payloads_to_accounts, ScreenCapturePreview, ScreenRegion,
 };
 use crate::system::clipboard::{default_clipboard_backend, ClipboardBackend, ClipboardManager};
+use crate::system::prefs::{AppPrefs, PrefsStore};
+use crate::system::window_geometry::WindowGeometry;
 use crate::vault::crypto::{default_key_protector, KdfParams, KeyProtector};
 use crate::vault::model::{
     AccountOtpView, AddAccountInput, AuthMode, RevealedAccountSecret, UpdateAccountInput,
     VaultSettings, VaultStatus,
 };
 use crate::vault::service::{current_unix_ms, VaultService};
-use crate::vault::storage::VaultStorage;
+use crate::vault::storage::{detect_runtime_paths, VaultStorage};
 
 const MAX_QR_BASE64_LEN: usize = 28 * 1024 * 1024;
 const MAX_BACKUP_BASE64_LEN: usize = 14 * 1024 * 1024;
@@ -87,15 +91,21 @@ pub struct SystemClockInfo {
 pub struct AppState {
     vault: Mutex<VaultService>,
     clipboard: ClipboardManager,
-    pending_snip_png: Mutex<Option<Vec<u8>>>,
+    prefs_store: PrefsStore,
+    prefs: Mutex<AppPrefs>,
+    pending_snip_png: Mutex<Option<Zeroizing<Vec<u8>>>>,
     last_activity_ms: Mutex<u64>,
+    lock_broadcast_pending: AtomicBool,
+    popup_blur_hidden_at: Mutex<Option<Instant>>,
 }
 
 impl AppState {
     pub fn new_default() -> Result<Self> {
-        let path = VaultStorage::default_path()?;
-        Self::new_with_deps(
-            VaultStorage::new(path),
+        let paths = detect_runtime_paths()?;
+        Self::new_with_full_deps(
+            VaultStorage::new(paths.vault_path),
+            PrefsStore::new(paths.prefs_path),
+            paths.portable_mode,
             default_key_protector(),
             KdfParams::default(),
             default_clipboard_backend(),
@@ -108,13 +118,109 @@ impl AppState {
         kdf_params: KdfParams,
         clipboard_backend: Arc<dyn ClipboardBackend>,
     ) -> Result<Self> {
-        let service = VaultService::new(storage, protector, kdf_params)?;
+        let prefs_path = storage
+            .vault_path()
+            .parent()
+            .map(|p| p.join("prefs.json"))
+            .unwrap_or_else(|| std::path::PathBuf::from("prefs.json"));
+        Self::new_with_full_deps(
+            storage,
+            PrefsStore::new(prefs_path),
+            false,
+            protector,
+            kdf_params,
+            clipboard_backend,
+        )
+    }
+
+    pub fn new_with_full_deps(
+        storage: VaultStorage,
+        prefs_store: PrefsStore,
+        portable_mode: bool,
+        protector: Box<dyn KeyProtector>,
+        kdf_params: KdfParams,
+        clipboard_backend: Arc<dyn ClipboardBackend>,
+    ) -> Result<Self> {
+        let service =
+            VaultService::new_with_portable_mode(storage, protector, kdf_params, portable_mode)?;
+        let mut prefs = prefs_store.load();
+        let status = service.status();
+        if status.unlocked {
+            prefs.sync_from_vault_settings(&status.settings);
+        }
         Ok(Self {
             vault: Mutex::new(service),
             clipboard: ClipboardManager::new(clipboard_backend),
+            prefs_store,
+            prefs: Mutex::new(prefs),
             pending_snip_png: Mutex::new(None),
             last_activity_ms: Mutex::new(current_unix_ms()),
+            lock_broadcast_pending: AtomicBool::new(false),
+            popup_blur_hidden_at: Mutex::new(None),
         })
+    }
+
+    pub fn get_prefs(&self) -> AppPrefs {
+        self.prefs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| AppPrefs::default())
+    }
+
+    /// Updates main window geometry in memory without blocking the UI thread on disk fsync.
+    pub fn cache_main_window_geometry(&self, geo: WindowGeometry) {
+        if let Ok(mut guard) = self.prefs.lock() {
+            guard.main_window = Some(geo);
+        }
+    }
+
+    /// Updates main window geometry and atomically flushes `prefs.json` under the prefs lock
+    /// so concurrent updates can never overwrite newer preferences out of order.
+    pub fn save_main_window_geometry(&self, geo: WindowGeometry) {
+        if let Ok(mut guard) = self.prefs.lock() {
+            guard.main_window = Some(geo);
+            let _ = self.prefs_store.save(&guard);
+        }
+    }
+
+    /// Atomically flushes current cached preferences to `prefs.json`.
+    pub fn flush_prefs(&self) {
+        if let Ok(guard) = self.prefs.lock() {
+            let _ = self.prefs_store.save(&guard);
+        }
+    }
+
+    fn sync_prefs_from_settings(&self, settings: &VaultSettings) {
+        if let Ok(mut guard) = self.prefs.lock() {
+            guard.sync_from_vault_settings(settings);
+            let _ = self.prefs_store.save(&guard);
+        }
+    }
+
+    pub fn mark_popup_blur_hidden(&self) {
+        if let Ok(mut guard) = self.popup_blur_hidden_at.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    pub fn was_popup_recently_blur_hidden(&self, window: Duration) -> bool {
+        if let Ok(mut guard) = self.popup_blur_hidden_at.lock() {
+            if let Some(ts) = guard.take() {
+                return ts.elapsed() <= window;
+            }
+        }
+        false
+    }
+
+    /// Returns true once if any lock transition occurred since the last check,
+    /// ensuring silent idle locks always broadcast `vault-locked` to all windows.
+    pub fn take_pending_lock_broadcast(&self) -> bool {
+        self.lock_broadcast_pending.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn is_vault_unlocked(&self) -> bool {
+        self.check_and_enforce_idle_lock();
+        self.vault.lock().map(|v| v.is_unlocked()).unwrap_or(false)
     }
 
     pub fn touch_activity(&self) {
@@ -145,6 +251,7 @@ impl AppState {
         };
         if should_lock {
             let _ = self.lock_vault();
+            self.lock_broadcast_pending.store(true, Ordering::SeqCst);
             return true;
         }
         false
@@ -161,7 +268,12 @@ impl AppState {
     pub fn get_vault_status(&self) -> std::result::Result<VaultStatus, IpcError> {
         self.check_and_enforce_idle_lock();
         let vault = self.lock_vault_mutex()?;
-        Ok(vault.status())
+        let mut status = vault.status();
+        if !status.unlocked {
+            self.get_prefs()
+                .apply_to_locked_settings(&mut status.settings);
+        }
+        Ok(status)
     }
 
     pub fn unlock_vault(
@@ -176,13 +288,18 @@ impl AppState {
                 None => vault.unlock_dpapi().map_err(IpcError::from)?,
             }
         };
+        if status.unlocked {
+            self.sync_prefs_from_settings(&status.settings);
+        }
         self.touch_activity();
         Ok(status)
     }
 
     pub fn lock_vault(&self) -> std::result::Result<VaultStatus, IpcError> {
         let mut vault = self.lock_vault_mutex()?;
-        let status = vault.lock();
+        let mut status = vault.lock();
+        self.get_prefs()
+            .apply_to_locked_settings(&mut status.settings);
         if let Ok(mut snip) = self.pending_snip_png.lock() {
             *snip = None;
         }
@@ -201,6 +318,15 @@ impl AppState {
         let vault = self.lock_vault_mutex()?;
         vault
             .list_accounts(current_unix_ms())
+            .map_err(IpcError::from)
+    }
+
+    pub fn list_quick_accounts(&self) -> std::result::Result<Vec<AccountOtpView>, IpcError> {
+        self.check_and_enforce_idle_lock();
+        let vault = self.lock_vault_mutex()?;
+        let sort_recent = vault.status().settings.popup_sort_recent;
+        vault
+            .list_accounts_sorted(current_unix_ms(), sort_recent)
             .map_err(IpcError::from)
     }
 
@@ -266,12 +392,13 @@ impl AppState {
     pub fn copy_account_otp(&self, id: &str) -> std::result::Result<CopyOtpResult, IpcError> {
         self.check_and_enforce_idle_lock();
         self.touch_activity();
+        let now_ms = current_unix_ms();
         let (code, clear_after_seconds) = {
             let vault = self.lock_vault_mutex()?;
             let status = vault.status();
             let code = Zeroizing::new(
                 vault
-                    .get_current_otp_code(id, current_unix_ms())
+                    .get_current_otp_code(id, now_ms)
                     .map_err(IpcError::from)?,
             );
             (code, status.settings.clipboard_clear_seconds)
@@ -279,6 +406,10 @@ impl AppState {
         self.clipboard
             .copy_sensitive(&code, clear_after_seconds)
             .map_err(IpcError::from)?;
+        // Record last_used_at after clipboard copy succeeds so copying stays responsive.
+        if let Ok(mut vault) = self.vault.lock() {
+            let _ = vault.record_account_used(id, now_ms);
+        }
         Ok(CopyOtpResult {
             copied: true,
             clear_after_seconds,
@@ -325,9 +456,9 @@ impl AppState {
                 "Encoded image is empty or exceeds size limit".into(),
             )));
         }
-        let bytes = BASE64.decode(clean.as_bytes()).map_err(|_| {
+        let bytes = Zeroizing::new(BASE64.decode(clean.as_bytes()).map_err(|_| {
             IpcError::from(LiteAuthError::QrDecodeFailed("Invalid Base64 image".into()))
-        })?;
+        })?);
         let payloads = decode_qr_from_image_bytes(&bytes).map_err(IpcError::from)?;
         let parsed = parse_qr_payloads_to_accounts(&payloads).map_err(IpcError::from)?;
         Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
@@ -357,7 +488,7 @@ impl AppState {
         let mut guard = self.pending_snip_png.lock().map_err(|_| {
             IpcError::from(LiteAuthError::SystemError("Snip state poisoned".into()))
         })?;
-        *guard = Some(png_bytes);
+        *guard = Some(Zeroizing::new(png_bytes));
         Ok(preview)
     }
 
@@ -426,8 +557,12 @@ impl AppState {
     ) -> std::result::Result<VaultSettings, IpcError> {
         self.check_and_enforce_idle_lock();
         self.touch_activity();
-        let mut vault = self.lock_vault_mutex()?;
-        vault.update_settings(settings).map_err(IpcError::from)
+        let saved = {
+            let mut vault = self.lock_vault_mutex()?;
+            vault.update_settings(settings).map_err(IpcError::from)?
+        };
+        self.sync_prefs_from_settings(&saved);
+        Ok(saved)
     }
 
     pub fn export_backup_base64(&self, passphrase: &str) -> std::result::Result<String, IpcError> {
@@ -583,5 +718,88 @@ mod tests {
             .is_err());
         // Vault remains completely healthy and listable
         assert!(state.list_accounts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn quick_accounts_sort_recent_and_prefs_survive_lock_in_portable_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let cb = Arc::new(InMemoryClipboardBackend::default());
+        let state = AppState::new_with_full_deps(
+            VaultStorage::new(dir.path().join("vault.dat")),
+            PrefsStore::new(dir.path().join("prefs.json")),
+            true,
+            default_key_protector(),
+            KdfParams::fast_for_test(),
+            cb,
+        )
+        .unwrap();
+
+        let status = state.get_vault_status().unwrap();
+        assert!(status.portable_mode);
+
+        let a1 = state
+            .add_account(AddAccountInput {
+                issuer: "GitHub".into(),
+                name: "one".into(),
+                note: "".into(),
+                secret: "JBSWY3DPEHPK3PXP".into(),
+                otp_type: OtpType::Totp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap();
+        let a2 = state
+            .add_account(AddAccountInput {
+                issuer: "AWS".into(),
+                name: "two".into(),
+                note: "".into(),
+                secret: "KRSXG5CTMVRXEZLU".into(),
+                otp_type: OtpType::Totp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap();
+
+        // Duplicate account rejected through AppState IPC boundary
+        let dup_err = state
+            .add_account(AddAccountInput {
+                issuer: "GitHub Dup".into(),
+                name: "dup".into(),
+                note: "".into(),
+                secret: "jbsw-y3dp-ehpk-3pxp".into(),
+                otp_type: OtpType::Totp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap_err();
+        assert_eq!(dup_err.code, crate::error::ErrorCode::DuplicateAccount);
+
+        // Enable popup_sort_recent + dark theme, then copy a2
+        let mut settings = status.settings;
+        settings.popup_sort_recent = true;
+        settings.theme = crate::vault::model::ThemeMode::Dark;
+        state.update_settings(settings).unwrap();
+
+        state.copy_account_otp(&a2.id).unwrap();
+        let quick = state.list_quick_accounts().unwrap();
+        assert_eq!(quick[0].id, a2.id);
+        assert!(quick[0].last_used_at > 0);
+        assert_eq!(quick[1].id, a1.id);
+
+        // Lock vault -> locked status still retains dark theme & popup_sort_recent from prefs.json
+        state
+            .set_master_password(None, "strong-pass-123".to_string())
+            .unwrap();
+        let locked = state.lock_vault().unwrap();
+        assert!(!locked.unlocked);
+        assert!(locked.portable_mode);
+        assert_eq!(locked.settings.theme, crate::vault::model::ThemeMode::Dark);
+        assert!(locked.settings.popup_sort_recent);
     }
 }

@@ -1,14 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-capability",
-  "description": "Least-privilege capability for LiteAuth main window",
-  "windows": ["main"],
+  "description": "Least-privilege capability for LiteAuth main and quick-popup windows (backend commands handle all privileged operations)",
+  "windows": ["main", "quick-popup"],
   "permissions": [
-    "core:default",
-    "core:window:allow-set-always-on-top",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
-    "core:window:allow-unminimize"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

@@ -6,6 +6,9 @@ export type AuthMode = 'dpapi' | 'master_password';
 export type ErrorCode =
   | 'INVALID_INPUT'
   | 'INVALID_SECRET'
+  | 'INVALID_SECRET_CHARS'
+  | 'SECRET_TOO_SHORT'
+  | 'DUPLICATE_ACCOUNT'
   | 'INVALID_URI'
   | 'INVALID_MIGRATION_DATA'
   | 'QR_DECODE_FAILED'
@@ -35,6 +38,8 @@ export interface VaultSettings {
   lock_on_windows_lock: boolean;
   privacy_mask: boolean;
   anti_screen_capture: boolean;
+  popup_sort_recent: boolean;
+  tray_swap_clicks: boolean;
 }
 
 export interface VaultStatus {
@@ -42,6 +47,7 @@ export interface VaultStatus {
   unlocked: boolean;
   auth_mode: AuthMode;
   account_count: number;
+  portable_mode: boolean;
   settings: VaultSettings;
 }
 
@@ -57,6 +63,7 @@ export interface AccountOtpView {
   counter: number;
   pinned: boolean;
   order: number;
+  last_used_at: number;
   created_at: number;
   updated_at: number;
   code: string;
@@ -136,4 +143,6 @@ export const DEFAULT_SETTINGS: VaultSettings = {
   lock_on_windows_lock: true,
   privacy_mask: false,
   anti_screen_capture: false,
+  popup_sort_recent: false,
+  tray_swap_clicks: false,
 };

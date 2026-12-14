@@ -13,11 +13,14 @@ import type {
   VaultStatus,
 } from '../types/otp';
 
+export type MainWindowAction = 'add' | 'settings';
+
 export interface LiteAuthApi {
   getVaultStatus(): Promise<VaultStatus>;
   unlockVault(password: string | null): Promise<VaultStatus>;
   lockVault(): Promise<VaultStatus>;
   listAccounts(): Promise<AccountOtpView[]>;
+  listQuickAccounts(): Promise<AccountOtpView[]>;
   addAccount(input: AddAccountInput): Promise<AccountOtpView>;
   addAccountsBatch(inputs: AddAccountInput[]): Promise<AccountOtpView[]>;
   updateAccount(input: UpdateAccountInput): Promise<AccountOtpView>;
@@ -37,6 +40,9 @@ export interface LiteAuthApi {
   updateSettings(settings: VaultSettings): Promise<VaultSettings>;
   setAlwaysOnTop(enabled: boolean): Promise<boolean>;
   hideWindow(): Promise<void>;
+  hideQuickPopup(): Promise<void>;
+  openMainWindow(action?: MainWindowAction | null): Promise<void>;
+  quitApp(): Promise<void>;
   exportBackupBase64(passphrase: string): Promise<string>;
   importBackupBase64(
     backupBase64: string,
@@ -51,6 +57,7 @@ export const tauriApi: LiteAuthApi = {
   unlockVault: (password) => invoke<VaultStatus>('unlock_vault', { password }),
   lockVault: () => invoke<VaultStatus>('lock_vault'),
   listAccounts: () => invoke<AccountOtpView[]>('list_accounts'),
+  listQuickAccounts: () => invoke<AccountOtpView[]>('list_quick_accounts'),
   addAccount: (input) => invoke<AccountOtpView>('add_account', { input }),
   addAccountsBatch: (inputs) => invoke<AccountOtpView[]>('add_accounts_batch', { inputs }),
   updateAccount: (input) => invoke<AccountOtpView>('update_account', { input }),
@@ -75,6 +82,9 @@ export const tauriApi: LiteAuthApi = {
   updateSettings: (settings) => invoke<VaultSettings>('update_settings', { settings }),
   setAlwaysOnTop: (enabled) => invoke<boolean>('set_always_on_top', { enabled }),
   hideWindow: () => invoke<void>('hide_window'),
+  hideQuickPopup: () => invoke<void>('hide_quick_popup'),
+  openMainWindow: (action = null) => invoke<void>('open_main_window', { action }),
+  quitApp: () => invoke<void>('quit_app'),
   exportBackupBase64: (passphrase) => invoke<string>('export_backup_base64', { passphrase }),
   importBackupBase64: (backupBase64, passphrase, replaceExisting) =>
     invoke<number>('import_backup_base64', { backupBase64, passphrase, replaceExisting }),
