@@ -198,20 +198,253 @@ impl KeyProtector for WindowsDpapiProtector {
     }
 }
 
-/// Deterministic software protector for non-Windows unit/integration tests.
+/// Wraps plaintext bytes with a 256-bit key using AES-256-GCM and a fresh 96-bit nonce.
 #[cfg(not(windows))]
+fn wrap_with_key(wrapping_key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<Vec<u8>> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let cipher = Aes256Gcm::new_from_slice(wrapping_key).map_err(|_| LiteAuthError::CryptoError)?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| LiteAuthError::CryptoError)?;
+    let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Unwraps bytes previously protected by `wrap_with_key`.
+#[cfg(not(windows))]
+fn unwrap_with_key(wrapping_key: &[u8; KEY_LEN], protected: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if protected.len() <= NONCE_LEN {
+        return Err(LiteAuthError::VaultCorrupted);
+    }
+    let (nonce_bytes, ct) = protected.split_at(NONCE_LEN);
+    let cipher = Aes256Gcm::new_from_slice(wrapping_key).map_err(|_| LiteAuthError::CryptoError)?;
+    let pt = cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map_err(|_| LiteAuthError::CryptoError)?;
+    Ok(Zeroizing::new(pt))
+}
+
+#[cfg(unix)]
+enum ExistingKeyRead {
+    Found(Zeroizing<[u8; KEY_LEN]>),
+    NotFound,
+}
+
+/// Unix per-user device key protector storing a randomly generated 256-bit key
+/// with strict owner-only permissions (`0700` dir / `0600` file) under the local user data dir.
+#[cfg(unix)]
+pub struct UnixKeyFileProtector {
+    key_path: Option<std::path::PathBuf>,
+    init_lock: std::sync::Mutex<()>,
+}
+
+#[cfg(unix)]
+impl UnixKeyFileProtector {
+    pub fn new(key_path: std::path::PathBuf) -> Self {
+        Self {
+            key_path: Some(key_path),
+            init_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn default_user_key() -> Self {
+        let key_path = directories::BaseDirs::new()
+            .map(|b| b.data_local_dir().join("LiteAuth").join(".device.key"));
+        Self {
+            key_path,
+            init_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn try_read_existing_key(path: &std::path::Path) -> Result<ExistingKeyRead> {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        let link_meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ExistingKeyRead::NotFound);
+            }
+            Err(_) => return Err(LiteAuthError::CryptoError),
+        };
+        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+            return Err(LiteAuthError::CryptoError);
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|_| LiteAuthError::CryptoError)?;
+        let meta = file.metadata().map_err(|_| LiteAuthError::CryptoError)?;
+        if !meta.file_type().is_file() || (meta.permissions().mode() & 0o077) != 0 {
+            return Err(LiteAuthError::CryptoError);
+        }
+
+        let mut raw = Zeroizing::new(Vec::with_capacity(KEY_LEN + 1));
+        file.take((KEY_LEN + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|_| LiteAuthError::CryptoError)?;
+        if raw.len() != KEY_LEN {
+            return Err(LiteAuthError::VaultCorrupted);
+        }
+
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        key.copy_from_slice(&raw);
+        Ok(ExistingKeyRead::Found(key))
+    }
+
+    fn read_required_key(path: &std::path::Path) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        match Self::try_read_existing_key(path)? {
+            ExistingKeyRead::Found(key) => Ok(key),
+            ExistingKeyRead::NotFound => Err(LiteAuthError::CryptoError),
+        }
+    }
+
+    fn ensure_private_dir(parent: &std::path::Path) -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        if parent.as_os_str().is_empty() {
+            return Ok(());
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|_| LiteAuthError::CryptoError)?;
+        let meta = std::fs::symlink_metadata(parent).map_err(|_| LiteAuthError::CryptoError)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(LiteAuthError::CryptoError);
+        }
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| LiteAuthError::CryptoError)
+    }
+
+    fn write_private_file(target: &std::path::Path, key: &[u8; KEY_LEN]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(target)?;
+        if let Err(e) = file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| file.write_all(key))
+            .and_then(|()| file.sync_all())
+        {
+            let _ = std::fs::remove_file(target);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn sync_parent_dir(parent: &std::path::Path) {
+        let dir_path = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = std::fs::File::open(dir_path) {
+            let _ = dir.sync_all();
+        }
+    }
+
+    fn create_key_file_fallback(
+        path: &std::path::Path,
+        parent: &std::path::Path,
+        key: Zeroizing<[u8; KEY_LEN]>,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        match Self::write_private_file(path, &key) {
+            Ok(()) => {
+                Self::sync_parent_dir(parent);
+                Ok(key)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Self::read_required_key(path)
+            }
+            Err(_) => Err(LiteAuthError::CryptoError),
+        }
+    }
+
+    fn create_key_file(path: &std::path::Path) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+        Self::ensure_private_dir(parent)?;
+
+        let key = generate_random_key();
+        let tmp_path = parent.join(format!(".device.key.{}.tmp", uuid::Uuid::new_v4()));
+        Self::write_private_file(&tmp_path, &key).map_err(|_| LiteAuthError::CryptoError)?;
+
+        // Atomically link into place without ever overwriting an existing key file
+        match std::fs::hard_link(&tmp_path, path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Self::sync_parent_dir(parent);
+                Ok(key)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Self::read_required_key(path)
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Self::create_key_file_fallback(path, parent, key)
+            }
+        }
+    }
+
+    fn load_existing_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        let path = self.key_path.as_deref().ok_or(LiteAuthError::CryptoError)?;
+        let _guard = self
+            .init_lock
+            .lock()
+            .map_err(|_| LiteAuthError::CryptoError)?;
+        Self::read_required_key(path)
+    }
+
+    fn load_or_create_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        let path = self.key_path.as_deref().ok_or(LiteAuthError::CryptoError)?;
+        let _guard = self
+            .init_lock
+            .lock()
+            .map_err(|_| LiteAuthError::CryptoError)?;
+        match Self::try_read_existing_key(path)? {
+            ExistingKeyRead::Found(key) => Ok(key),
+            ExistingKeyRead::NotFound => Self::create_key_file(path),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl KeyProtector for UnixKeyFileProtector {
+    fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let key = self.load_or_create_key()?;
+        wrap_with_key(&key, plaintext)
+    }
+
+    fn unprotect(&self, protected: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let key = self.load_existing_key()?;
+        unwrap_with_key(&key, protected)
+    }
+}
+
+/// Deterministic software protector for non-Windows unit/integration tests only.
+#[cfg(all(not(windows), any(test, not(unix))))]
 pub struct LocalTestKeyProtector {
     wrapping_key: Zeroizing<[u8; KEY_LEN]>,
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(test, not(unix))))]
 impl Default for LocalTestKeyProtector {
     fn default() -> Self {
         Self::new_with_key([0x5A; KEY_LEN])
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(test, not(unix))))]
 impl LocalTestKeyProtector {
     pub fn new_with_key(key: [u8; KEY_LEN]) -> Self {
         Self {
@@ -220,33 +453,14 @@ impl LocalTestKeyProtector {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(test, not(unix))))]
 impl KeyProtector for LocalTestKeyProtector {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let cipher = Aes256Gcm::new_from_slice(&*self.wrapping_key)
-            .map_err(|_| LiteAuthError::CryptoError)?;
-        let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
-            .map_err(|_| LiteAuthError::CryptoError)?;
-        let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&ct);
-        Ok(out)
+        wrap_with_key(&self.wrapping_key, plaintext)
     }
 
     fn unprotect(&self, protected: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        if protected.len() <= NONCE_LEN {
-            return Err(LiteAuthError::VaultCorrupted);
-        }
-        let (nonce_bytes, ct) = protected.split_at(NONCE_LEN);
-        let cipher = Aes256Gcm::new_from_slice(&*self.wrapping_key)
-            .map_err(|_| LiteAuthError::CryptoError)?;
-        let pt = cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ct)
-            .map_err(|_| LiteAuthError::CryptoError)?;
-        Ok(Zeroizing::new(pt))
+        unwrap_with_key(&self.wrapping_key, protected)
     }
 }
 
@@ -255,7 +469,11 @@ pub fn default_key_protector() -> Box<dyn KeyProtector> {
     {
         Box::new(WindowsDpapiProtector)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(test)))]
+    {
+        Box::new(UnixKeyFileProtector::default_user_key())
+    }
+    #[cfg(all(not(windows), any(test, not(unix))))]
     {
         Box::new(LocalTestKeyProtector::default())
     }
@@ -611,5 +829,60 @@ mod tests {
             import_encrypted_backup(&backup, "wrong-pass"),
             Err(LiteAuthError::WrongPassword)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_key_file_protector_generates_unique_private_key_and_roundtrips() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let key_path_a = dir_a.path().join("keys").join(".device.key");
+        let key_path_b = dir_b.path().join("keys").join(".device.key");
+
+        let protector_a = UnixKeyFileProtector::new(key_path_a.clone());
+        let dek = generate_random_key();
+        let protected = protector_a.protect(&*dek).unwrap();
+
+        // Key file and parent dir must exist with owner-only permissions (0600 / 0700)
+        let file_mode = std::fs::metadata(&key_path_a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let dir_mode = std::fs::metadata(key_path_a.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        // Fresh instance pointing at the same key file must decrypt identically
+        let protector_a2 = UnixKeyFileProtector::new(key_path_a.clone());
+        let recovered = protector_a2.unprotect(&protected).unwrap();
+        assert_eq!(recovered.as_slice(), dek.as_slice());
+
+        // unprotect() on a missing key path must fail WITHOUT creating a key file
+        let protector_b = UnixKeyFileProtector::new(key_path_b.clone());
+        assert!(protector_b.unprotect(&protected).is_err());
+        assert!(!key_path_b.exists());
+
+        // Separate directory must generate a distinct random key (never hardcoded)
+        let _ = protector_b.protect(&*dek).unwrap();
+        assert!(protector_b.unprotect(&protected).is_err());
+
+        // Overly permissive key file (0644) must be rejected
+        std::fs::set_permissions(&key_path_a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(protector_a2.unprotect(&protected).is_err());
+        std::fs::set_permissions(&key_path_a, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Symlinked key file must be rejected
+        let symlink_path = dir_a.path().join("keys").join(".symlink.key");
+        std::os::unix::fs::symlink(&key_path_a, &symlink_path).unwrap();
+        let protector_symlink = UnixKeyFileProtector::new(symlink_path);
+        assert!(protector_symlink.unprotect(&protected).is_err());
+
+        // Corrupted key file length must be rejected
+        std::fs::write(&key_path_a, b"short-key").unwrap();
+        let protector_corrupt = UnixKeyFileProtector::new(key_path_a);
+        assert!(protector_corrupt.unprotect(&protected).is_err());
     }
 }

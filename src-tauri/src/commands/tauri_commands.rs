@@ -6,10 +6,13 @@ use zeroize::Zeroizing;
 use crate::commands::{AppState, CopyOtpResult, ParsedAccountPreview, SystemClockInfo};
 use crate::error::{IpcError, LiteAuthError};
 use crate::qr::{ScreenCapturePreview, ScreenRegion};
+#[cfg(windows)]
+use crate::system::tray::QUICK_POPUP_LABEL;
 use crate::system::tray::{
     hide_quick_popup as hide_popup_window, persist_main_window_geometry, show_main_window,
-    toggle_main_window, MAIN_WINDOW_LABEL, QUICK_POPUP_LABEL,
+    toggle_main_window, MAIN_WINDOW_LABEL,
 };
+#[cfg(windows)]
 use crate::system::windows_security::set_window_display_affinity;
 use crate::vault::model::{
     AccountOtpView, AddAccountInput, RevealedAccountSecret, UpdateAccountInput, VaultSettings,
@@ -452,16 +455,19 @@ pub fn apply_runtime_settings(
         .set_always_on_top(settings.always_on_top)
         .map_err(|e| IpcError::from(LiteAuthError::SystemError(e.to_string())))?;
 
-    if let Ok(hwnd) = window.hwnd() {
-        set_window_display_affinity(hwnd.0 as isize, settings.anti_screen_capture)
-            .map_err(IpcError::from)?;
-    }
-
-    // Apply anti-screen-capture to the quick-popup window as well
-    if let Some(popup) = app.get_webview_window(QUICK_POPUP_LABEL) {
-        if let Ok(hwnd) = popup.hwnd() {
+    #[cfg(windows)]
+    {
+        if let Ok(hwnd) = window.hwnd() {
             set_window_display_affinity(hwnd.0 as isize, settings.anti_screen_capture)
                 .map_err(IpcError::from)?;
+        }
+
+        // Apply anti-screen-capture to the quick-popup window as well
+        if let Some(popup) = app.get_webview_window(QUICK_POPUP_LABEL) {
+            if let Ok(hwnd) = popup.hwnd() {
+                set_window_display_affinity(hwnd.0 as isize, settings.anti_screen_capture)
+                    .map_err(IpcError::from)?;
+            }
         }
     }
 

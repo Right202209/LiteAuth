@@ -69,6 +69,30 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
         builder = builder.icon(icon.clone());
     }
 
+    // Linux AppIndicator requires a menu for the tray icon to be visible and interactive.
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::menu::{Menu, MenuItem};
+        let show_item = MenuItem::with_id(app, "tray-show-main", "打开主窗口", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray-quit", "退出 LiteAuth", true, None::<&str>)?;
+        let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+        builder =
+            builder
+                .menu(&menu)
+                .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                    "tray-show-main" => show_main_window(app_handle),
+                    "tray-quit" => {
+                        persist_main_window_geometry(app_handle);
+                        if let Some(state) = app_handle.try_state::<AppState>() {
+                            let _ = state.lock_vault();
+                            let _ = state.clear_clipboard_if_sensitive();
+                        }
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                });
+    }
+
     let _tray = builder.build(app)?;
     Ok(())
 }

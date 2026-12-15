@@ -2,7 +2,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{LiteAuthError, Result};
 
@@ -14,46 +14,97 @@ pub trait ClipboardBackend: Send + Sync {
     fn get_image_rgba(&self) -> Result<Option<(u32, u32, Vec<u8>)>>;
 }
 
-#[cfg(windows)]
-pub struct SystemClipboardBackend;
+#[cfg(any(windows, feature = "desktop-runtime"))]
+pub struct SystemClipboardBackend {
+    /// Kept alive across calls so Linux/X11 selection ownership is retained until cleared or exit.
+    clipboard: Mutex<Option<arboard::Clipboard>>,
+}
 
-#[cfg(windows)]
+#[cfg(any(windows, feature = "desktop-runtime"))]
+impl SystemClipboardBackend {
+    pub fn new() -> Self {
+        Self {
+            clipboard: Mutex::new(None),
+        }
+    }
+
+    fn with_clipboard<T, F>(&self, op: F) -> Result<T>
+    where
+        F: FnOnce(&mut arboard::Clipboard) -> Result<T>,
+    {
+        let mut guard = self
+            .clipboard
+            .lock()
+            .map_err(|_| LiteAuthError::SystemError("Clipboard lock poisoned".into()))?;
+        if guard.is_none() {
+            let cb = arboard::Clipboard::new()
+                .map_err(|e| LiteAuthError::SystemError(format!("Clipboard open failed: {e}")))?;
+            *guard = Some(cb);
+        }
+        let cb = guard
+            .as_mut()
+            .ok_or_else(|| LiteAuthError::SystemError("Clipboard unavailable".into()))?;
+        op(cb)
+    }
+}
+
+#[cfg(any(windows, feature = "desktop-runtime"))]
+impl Default for SystemClipboardBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(windows, feature = "desktop-runtime"))]
 impl ClipboardBackend for SystemClipboardBackend {
     fn get_text(&self) -> Result<Option<String>> {
-        let mut cb = arboard::Clipboard::new()
-            .map_err(|e| LiteAuthError::SystemError(format!("Clipboard open failed: {e}")))?;
-        match cb.get_text() {
+        self.with_clipboard(|cb| match cb.get_text() {
             Ok(text) => Ok(Some(text)),
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
             Err(e) => Err(LiteAuthError::SystemError(format!(
                 "Clipboard read failed: {e}"
             ))),
-        }
+        })
     }
 
     fn set_text(&self, text: &str) -> Result<()> {
-        use arboard::SetExtWindows;
-        let mut cb = arboard::Clipboard::new()
-            .map_err(|e| LiteAuthError::SystemError(format!("Clipboard open failed: {e}")))?;
-        // Exclude sensitive OTP codes from Windows Clipboard History (Win+V) and Cloud Clipboard Sync.
-        cb.set()
-            .exclude_from_history()
-            .exclude_from_cloud()
-            .text(text.to_string())
-            .map_err(|e| LiteAuthError::SystemError(format!("Clipboard write failed: {e}")))
+        self.with_clipboard(|cb| {
+            #[cfg(windows)]
+            {
+                use arboard::SetExtWindows;
+                // Exclude sensitive OTP codes from Windows Clipboard History (Win+V) and Cloud Clipboard Sync.
+                cb.set()
+                    .exclude_from_history()
+                    .exclude_from_cloud()
+                    .text(text.to_string())
+                    .map_err(|e| LiteAuthError::SystemError(format!("Clipboard write failed: {e}")))
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                use arboard::SetExtLinux;
+                // Mark OTP copy with `x-kde-passwordManagerHint=secret` so Linux clipboard managers skip history.
+                cb.set()
+                    .exclude_from_history()
+                    .text(text.to_string())
+                    .map_err(|e| LiteAuthError::SystemError(format!("Clipboard write failed: {e}")))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                cb.set_text(text.to_string())
+                    .map_err(|e| LiteAuthError::SystemError(format!("Clipboard write failed: {e}")))
+            }
+        })
     }
 
     fn clear(&self) -> Result<()> {
-        let mut cb = arboard::Clipboard::new()
-            .map_err(|e| LiteAuthError::SystemError(format!("Clipboard open failed: {e}")))?;
-        cb.clear()
-            .map_err(|e| LiteAuthError::SystemError(format!("Clipboard clear failed: {e}")))
+        self.with_clipboard(|cb| {
+            cb.clear()
+                .map_err(|e| LiteAuthError::SystemError(format!("Clipboard clear failed: {e}")))
+        })
     }
 
     fn get_image_rgba(&self) -> Result<Option<(u32, u32, Vec<u8>)>> {
-        let mut cb = arboard::Clipboard::new()
-            .map_err(|e| LiteAuthError::SystemError(format!("Clipboard open failed: {e}")))?;
-        match cb.get_image() {
+        self.with_clipboard(|cb| match cb.get_image() {
             Ok(img) => {
                 let width = u32::try_from(img.width).map_err(|_| {
                     LiteAuthError::QrDecodeFailed("Clipboard image width overflow".into())
@@ -67,7 +118,7 @@ impl ClipboardBackend for SystemClipboardBackend {
             Err(e) => Err(LiteAuthError::SystemError(format!(
                 "Clipboard image read failed: {e}"
             ))),
-        }
+        })
     }
 }
 
@@ -123,11 +174,11 @@ impl ClipboardBackend for InMemoryClipboardBackend {
 }
 
 pub fn default_clipboard_backend() -> Arc<dyn ClipboardBackend> {
-    #[cfg(windows)]
+    #[cfg(any(windows, feature = "desktop-runtime"))]
     {
-        Arc::new(SystemClipboardBackend)
+        Arc::new(SystemClipboardBackend::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, feature = "desktop-runtime")))]
     {
         Arc::new(InMemoryClipboardBackend::default())
     }
@@ -330,6 +381,7 @@ fn clear_backend_if_matches(
     expected_digest: &[u8; 32],
 ) -> Result<bool> {
     if let Ok(Some(current)) = backend.get_text() {
+        let current = Zeroizing::new(current);
         if sha256_bytes(current.as_bytes()) == *expected_digest {
             backend.clear()?;
             return Ok(true);

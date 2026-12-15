@@ -5,7 +5,7 @@ pub mod qr;
 pub mod system;
 pub mod vault;
 
-#[cfg(windows)]
+#[cfg(any(windows, feature = "desktop-runtime"))]
 pub fn run() {
     use commands::tauri_commands::{self, apply_runtime_settings};
     use commands::AppState;
@@ -152,7 +152,9 @@ pub fn run() {
         .expect("error while running LiteAuth");
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, feature = "desktop-runtime")))]
 pub fn run() {
-    eprintln!("LiteAuth desktop runtime targets Windows 10/11 (Tauri 2 + WebView2).");
+    eprintln!(
+        "LiteAuth desktop runtime requires Windows or building with `--features desktop-runtime`."
+    );
 }

@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(any(windows, feature = "desktop-runtime"))]
 pub mod tauri_commands;
 
 use std::sync::atomic::{AtomicBool, Ordering};

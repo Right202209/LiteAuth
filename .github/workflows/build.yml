@@ -1,4 +1,4 @@
-name: Build LiteAuth (Windows)
+name: Build LiteAuth
 
 on:
   push:
@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -73,9 +75,87 @@ jobs:
             src-tauri/target/release/liteauth.exe
           if-no-files-found: error
 
+  build-linux:
+    name: Test & Build Linux Packages
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            rpm \
+            file
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck, lint, tests & build
+        run: |
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+          pnpm build
+
+      - name: Rust format, clippy & tests
+        run: |
+          cargo fmt --check --manifest-path src-tauri/Cargo.toml
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features desktop-runtime -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --features desktop-runtime
+
+      - name: Build Tauri Linux packages (DEB, RPM & AppImage)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: pnpm tauri build
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: liteauth-linux-x64
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/rpm/*.rpm
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/liteauth
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: build-windows
+    needs: [build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -85,7 +165,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: liteauth-windows-x64
-          path: release-assets
+          path: release-assets/windows
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: liteauth-linux-x64
+          path: release-assets/linux
 
       - name: Create GitHub Release
         env:
@@ -93,8 +179,18 @@ jobs:
         run: |
           shopt -s globstar nullglob
           TAG="${GITHUB_REF#refs/tags/}"
-          FILES=(release-assets/**/*.exe release-assets/**/*.msi)
+          FILES=(
+            release-assets/windows/**/*.exe
+            release-assets/windows/**/*.msi
+            release-assets/linux/**/*.deb
+            release-assets/linux/**/*.rpm
+            release-assets/linux/**/*.AppImage
+          )
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "No release assets found" >&2
+            exit 1
+          fi
           gh release create "$TAG" "${FILES[@]}" \
-            --repo "${{ github.repository }}" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "LiteAuth $TAG" \
             --generate-notes

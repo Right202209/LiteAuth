@@ -179,9 +179,26 @@ impl VaultStorage {
 
     fn ensure_parent_dir(&self) -> Result<()> {
         if let Some(parent) = self.vault_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                LiteAuthError::IoError(format!("Failed creating vault directory: {e}"))
-            })?;
+            if parent.as_os_str().is_empty() {
+                return Ok(());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|e| {
+                        LiteAuthError::IoError(format!("Failed creating vault directory: {e}"))
+                    })?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    LiteAuthError::IoError(format!("Failed creating vault directory: {e}"))
+                })?;
+            }
         }
         Ok(())
     }
@@ -247,9 +264,14 @@ pub(crate) fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<()> {
     let tmp_path = parent.join(tmp_name);
 
     {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&tmp_path)
             .map_err(|e| LiteAuthError::IoError(format!("Failed creating temp file: {e}")))?;
 
@@ -399,5 +421,34 @@ mod tests {
         let by_dir = resolve_app_paths(Some(exe_dir.path()), Some(cfg_dir.path())).unwrap();
         assert!(by_dir.portable_mode);
         assert_eq!(by_dir.data_dir, exe_dir.path().join("data"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_atomic_write_enforces_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = VaultStorage::new(dir.path().join("vault.dat"));
+        let protector = default_key_protector();
+        let dek = generate_random_key();
+        let env1 = encrypt_vault_dpapi(br#"{"v":1}"#, &dek, protector.as_ref()).unwrap();
+        let env2 = encrypt_vault_dpapi(br#"{"v":2}"#, &dek, protector.as_ref()).unwrap();
+
+        storage.save_envelope(&env1).unwrap();
+        storage.save_envelope(&env2).unwrap();
+
+        let vault_mode = fs::metadata(storage.vault_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let backup_mode = fs::metadata(storage.backup_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(vault_mode, 0o600);
+        assert_eq!(backup_mode, 0o600);
     }
 }
