@@ -10,7 +10,7 @@ use serde::Serialize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{IpcError, LiteAuthError, Result};
-use crate::otp::migration::parse_migration_uri;
+use crate::otp::migration::{parse_migration_uri, parse_migration_uri_detailed};
 use crate::otp::uri::{parse_otpauth_uri, ParsedOtpAccount};
 use crate::qr::{
     capture_virtual_screen_png, decode_qr_from_cropped_png, decode_qr_from_image_bytes,
@@ -21,14 +21,21 @@ use crate::system::prefs::{AppPrefs, PrefsStore};
 use crate::system::window_geometry::WindowGeometry;
 use crate::vault::crypto::{default_key_protector, KdfParams, KeyProtector};
 use crate::vault::model::{
-    AccountOtpView, AddAccountInput, AuthMode, RevealedAccountSecret, UpdateAccountInput,
-    VaultSettings, VaultStatus,
+    AccountOtpView, AddAccountInput, AuthMode, BatchImportResult, RevealedAccountSecret,
+    SkippedImportItem, UpdateAccountInput, VaultSettings, VaultStatus,
 };
 use crate::vault::service::{current_unix_ms, VaultService};
 use crate::vault::storage::{detect_runtime_paths, VaultStorage};
 
 const MAX_QR_BASE64_LEN: usize = 28 * 1024 * 1024;
-const MAX_BACKUP_BASE64_LEN: usize = 14 * 1024 * 1024;
+const MAX_BACKUP_BASE64_LEN: usize = 90 * 1024 * 1024;
+const MAX_PLAIN_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParseUriReport {
+    pub accounts: Vec<ParsedAccountPreview>,
+    pub skipped_invalid: Vec<SkippedImportItem>,
+}
 
 #[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct ParsedAccountPreview {
@@ -354,6 +361,81 @@ impl AppState {
             .map_err(IpcError::from)
     }
 
+    pub fn add_accounts_batch_detailed(
+        &self,
+        inputs: Vec<AddAccountInput>,
+        skip_invalid: bool,
+    ) -> std::result::Result<BatchImportResult, IpcError> {
+        self.check_and_enforce_idle_lock();
+        self.touch_activity();
+        let mut vault = self.lock_vault_mutex()?;
+        vault
+            .add_accounts_batch_with_options(inputs, skip_invalid, current_unix_ms())
+            .map_err(IpcError::from)
+    }
+
+    pub fn dismiss_recovery_notice(&self) -> std::result::Result<(), IpcError> {
+        let mut vault = self.lock_vault_mutex()?;
+        vault.dismiss_recovery_notice();
+        Ok(())
+    }
+
+    pub fn reset_corrupted_vault(&self) -> std::result::Result<VaultStatus, IpcError> {
+        let status = {
+            let mut vault = self.lock_vault_mutex()?;
+            vault.reset_corrupted_vault().map_err(IpcError::from)?
+        };
+        if status.unlocked {
+            self.sync_prefs_from_settings(&status.settings);
+        }
+        self.touch_activity();
+        Ok(status)
+    }
+
+    pub fn recover_vault_from_backup(
+        &self,
+        backup_base64: &str,
+        passphrase: &str,
+    ) -> std::result::Result<VaultStatus, IpcError> {
+        let trimmed = backup_base64.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_BACKUP_BASE64_LEN {
+            return Err(IpcError::from(LiteAuthError::InvalidInput(
+                "Backup payload is empty or exceeds size limit".into(),
+            )));
+        }
+        let bytes = BASE64
+            .decode(trimmed.as_bytes())
+            .map_err(|_| IpcError::from(LiteAuthError::VaultCorrupted))?;
+        let status = {
+            let mut vault = self.lock_vault_mutex()?;
+            vault
+                .recover_vault_from_backup(&bytes, passphrase)
+                .map_err(IpcError::from)?
+        };
+        if status.unlocked {
+            self.sync_prefs_from_settings(&status.settings);
+        }
+        self.touch_activity();
+        Ok(status)
+    }
+
+    pub fn copy_plain_text(&self, text: &str) -> std::result::Result<(), IpcError> {
+        self.require_vault_unlocked()?;
+        self.touch_activity();
+        if text.len() > MAX_PLAIN_CLIPBOARD_BYTES {
+            return Err(IpcError::from(LiteAuthError::InvalidInput(
+                "Clipboard text exceeds maximum size limit".into(),
+            )));
+        }
+        self.clipboard.copy_plain_text(text).map_err(IpcError::from)
+    }
+
+    pub fn read_clipboard_text(&self) -> std::result::Result<Option<String>, IpcError> {
+        self.require_vault_unlocked()?;
+        self.touch_activity();
+        self.clipboard.read_text().map_err(IpcError::from)
+    }
+
     pub fn update_account(
         &self,
         input: UpdateAccountInput,
@@ -443,6 +525,32 @@ impl AppState {
             vec![parse_otpauth_uri(trimmed).map_err(IpcError::from)?]
         };
         Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
+    }
+
+    pub fn parse_uri_detailed(
+        &self,
+        raw_uri: &str,
+    ) -> std::result::Result<ParseUriReport, IpcError> {
+        self.require_vault_unlocked()?;
+        let trimmed = raw_uri.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("otpauth-migration://") {
+            let report = parse_migration_uri_detailed(trimmed).map_err(IpcError::from)?;
+            Ok(ParseUriReport {
+                accounts: report
+                    .accounts
+                    .into_iter()
+                    .map(ParsedAccountPreview::from)
+                    .collect(),
+                skipped_invalid: report.skipped_invalid,
+            })
+        } else {
+            let single = parse_otpauth_uri(trimmed).map_err(IpcError::from)?;
+            Ok(ParseUriReport {
+                accounts: vec![ParsedAccountPreview::from(single)],
+                skipped_invalid: Vec::new(),
+            })
+        }
     }
 
     pub fn decode_qr_image_base64(
@@ -801,5 +909,84 @@ mod tests {
         assert!(locked.portable_mode);
         assert_eq!(locked.settings.theme, crate::vault::model::ThemeMode::Dark);
         assert!(locked.settings.popup_sort_recent);
+    }
+
+    #[test]
+    fn plain_clipboard_and_corrupted_recovery_and_batch_detailed_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cb = Arc::new(InMemoryClipboardBackend::default());
+        let state = AppState::new_with_deps(
+            VaultStorage::new(dir.path().join("vault.dat")),
+            default_key_protector(),
+            KdfParams::fast_for_test(),
+            cb,
+        )
+        .unwrap();
+
+        // Plain clipboard read/write works when unlocked
+        state.copy_plain_text("decoded-base64-text").unwrap();
+        assert_eq!(
+            state.read_clipboard_text().unwrap().as_deref(),
+            Some("decoded-base64-text")
+        );
+
+        // Batch detailed import skips invalid entries and reports index + issuer/name
+        let report = state
+            .add_accounts_batch_detailed(
+                vec![
+                    AddAccountInput {
+                        issuer: "GitHub".into(),
+                        name: "good".into(),
+                        note: String::new(),
+                        secret: "JBSWY3DPEHPK3PXP".into(),
+                        otp_type: OtpType::Totp,
+                        algorithm: OtpAlgorithm::Sha1,
+                        digits: 6,
+                        period: 30,
+                        counter: 0,
+                    },
+                    AddAccountInput {
+                        issuer: "BadCo".into(),
+                        name: "bad".into(),
+                        note: String::new(),
+                        secret: "BAD!SECRET".into(),
+                        otp_type: OtpType::Totp,
+                        algorithm: OtpAlgorithm::Sha1,
+                        digits: 6,
+                        period: 30,
+                        counter: 0,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.skipped_invalid.len(), 1);
+        assert_eq!(report.skipped_invalid[0].index, 2);
+        assert_eq!(report.skipped_invalid[0].issuer, "BadCo");
+
+        let backup_b64 = state.export_backup_base64("recover-pass-42").unwrap();
+        drop(state);
+
+        // Corrupt both primary & backup -> AppState initializes into corrupted recovery state
+        std::fs::write(dir.path().join("vault.dat"), b"broken1").unwrap();
+        std::fs::write(dir.path().join("vault.dat.bak"), b"broken2").unwrap();
+        let recovered_state = AppState::new_with_deps(
+            VaultStorage::new(dir.path().join("vault.dat")),
+            default_key_protector(),
+            KdfParams::fast_for_test(),
+            Arc::new(InMemoryClipboardBackend::default()),
+        )
+        .unwrap();
+        let st = recovered_state.get_vault_status().unwrap();
+        assert!(st.corrupted);
+        assert!(!st.unlocked);
+
+        let restored = recovered_state
+            .recover_vault_from_backup(&backup_b64, "recover-pass-42")
+            .unwrap();
+        assert!(restored.unlocked);
+        assert!(!restored.corrupted);
+        assert_eq!(restored.account_count, 1);
     }
 }

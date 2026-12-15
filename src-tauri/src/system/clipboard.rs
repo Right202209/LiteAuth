@@ -10,6 +10,9 @@ use crate::error::{LiteAuthError, Result};
 pub trait ClipboardBackend: Send + Sync {
     fn get_text(&self) -> Result<Option<String>>;
     fn set_text(&self, text: &str) -> Result<()>;
+    fn set_plain_text(&self, text: &str) -> Result<()> {
+        self.set_text(text)
+    }
     fn clear(&self) -> Result<()>;
     fn get_image_rgba(&self) -> Result<Option<(u32, u32, Vec<u8>)>>;
 }
@@ -93,6 +96,13 @@ impl ClipboardBackend for SystemClipboardBackend {
                 cb.set_text(text.to_string())
                     .map_err(|e| LiteAuthError::SystemError(format!("Clipboard write failed: {e}")))
             }
+        })
+    }
+
+    fn set_plain_text(&self, text: &str) -> Result<()> {
+        self.with_clipboard(|cb| {
+            cb.set_text(text.to_string())
+                .map_err(|e| LiteAuthError::SystemError(format!("Clipboard write failed: {e}")))
         })
     }
 
@@ -295,6 +305,31 @@ impl ClipboardManager {
         Ok(cleared)
     }
 
+    /// Copies non-sensitive plain text (e.g., Base64 decoded output) via the OS clipboard
+    /// without scheduling an OTP auto-clear timer.
+    pub fn copy_plain_text(&self, text: &str) -> Result<()> {
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|_| LiteAuthError::SystemError("Clipboard IO lock poisoned".into()))?;
+        self.backend.set_plain_text(text)?;
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.clear_digest();
+        }
+        cvar.notify_one();
+        Ok(())
+    }
+
+    /// Reads current text from the OS clipboard.
+    pub fn read_text(&self) -> Result<Option<String>> {
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|_| LiteAuthError::SystemError("Clipboard IO lock poisoned".into()))?;
+        self.backend.get_text()
+    }
+
     pub fn read_image_rgba(&self) -> Result<Option<(u32, u32, Vec<u8>)>> {
         self.backend.get_image_rgba()
     }
@@ -438,5 +473,18 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(1_250));
         assert_eq!(backend.get_text().unwrap(), None);
+    }
+
+    #[test]
+    fn plain_text_copy_and_read_roundtrip_clears_sensitive_tracker() {
+        let backend = Arc::new(InMemoryClipboardBackend::default());
+        let mgr = ClipboardManager::new(backend.clone());
+
+        mgr.copy_sensitive("482910", 0).unwrap();
+        mgr.copy_plain_text("Hello, Base64!").unwrap();
+        assert_eq!(mgr.read_text().unwrap().as_deref(), Some("Hello, Base64!"));
+        // Subsequent sensitive clear must not wipe plain text
+        assert!(!mgr.clear_if_still_sensitive().unwrap());
+        assert_eq!(mgr.read_text().unwrap().as_deref(), Some("Hello, Base64!"));
     }
 }

@@ -140,22 +140,48 @@ impl VaultStorage {
         Ok(candidates)
     }
 
-    /// Atomically writes the encrypted envelope:
+    /// Atomically writes the encrypted envelope and synchronizes `.bak`:
     /// 1. Ensures parent directory exists
-    /// 2. If a valid primary vault already exists, atomically copies it to `.bak`
-    /// 3. Writes new envelope to same-directory temp file -> `sync_all()` -> atomic replace
+    /// 2. If a valid primary vault already exists and `.bak` is missing/corrupt, preserves it in `.bak`
+    ///    before touching `vault.dat` (crash safety during primary replace)
+    /// 3. Writes new envelope to same-directory temp file -> `sync_all()` -> atomic replace `vault.dat`
+    /// 4. Atomically synchronizes `.bak` to the newly persisted verified generation so a subsequent
+    ///    corruption of `vault.dat` does not silently lose the latest committed changes (e.g. batch imports)
     pub fn save_envelope(&self, envelope: &VaultEnvelope) -> Result<()> {
         self.ensure_parent_dir()?;
 
-        // Rotate existing valid primary into `.bak` before replacing
-        if self.vault_path.exists() && self.read_envelope_file(&self.vault_path).is_ok() {
+        // Ensure `.bak` holds a valid previous generation before replacing primary.
+        if self.vault_path.exists()
+            && self.read_envelope_file(&self.vault_path).is_ok()
+            && self.read_envelope_file(&self.backup_path).is_err()
+        {
             let existing_bytes = fs::read(&self.vault_path).map_err(|e| {
                 LiteAuthError::IoError(format!("Failed reading current vault: {e}"))
             })?;
             atomic_write_bytes(&self.backup_path, &existing_bytes)?;
         }
 
-        self.save_envelope_without_rotating_backup(envelope)
+        let serialized =
+            serde_json::to_vec_pretty(envelope).map_err(|_| LiteAuthError::CryptoError)?;
+        atomic_write_bytes(&self.vault_path, &serialized)?;
+        atomic_write_bytes(&self.backup_path, &serialized)?;
+        Ok(())
+    }
+
+    /// Moves corrupted `vault.dat` / `vault.dat.bak` files aside with a `.corrupted.<suffix>`
+    /// extension before resetting or recovering the vault, preserving evidence for offline recovery.
+    pub fn archive_corrupted_files(&self, suffix: &str) -> Result<()> {
+        for path in [&self.vault_path, &self.backup_path] {
+            if path.exists() {
+                let mut archived = path.as_os_str().to_os_string();
+                archived.push(format!(".corrupted.{suffix}"));
+                let archived_path = PathBuf::from(archived);
+                fs::rename(path, &archived_path).map_err(|e| {
+                    LiteAuthError::IoError(format!("Failed archiving corrupted vault file: {e}"))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Atomically writes both `.bak` and primary vault with the same new envelope.
@@ -344,7 +370,7 @@ mod tests {
     use crate::vault::crypto::{default_key_protector, encrypt_vault_dpapi, generate_random_key};
 
     #[test]
-    fn atomic_write_creates_backup_and_rolls_back_on_corruption() {
+    fn atomic_write_syncs_backup_to_latest_and_recovers_on_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let storage = VaultStorage::new(dir.path().join("vault.dat"));
         let protector = default_key_protector();
@@ -353,7 +379,7 @@ mod tests {
         let env1 = encrypt_vault_dpapi(b"version-1", &dek, protector.as_ref()).unwrap();
         storage.save_envelope(&env1).unwrap();
         assert!(storage.vault_path().exists());
-        assert!(!storage.backup_path().exists());
+        assert!(storage.backup_path().exists());
 
         let env2 = encrypt_vault_dpapi(b"version-2", &dek, protector.as_ref()).unwrap();
         storage.save_envelope(&env2).unwrap();
@@ -362,9 +388,10 @@ mod tests {
         // Corrupt the primary file with garbage
         fs::write(storage.vault_path(), b"{corrupted-truncated-json").unwrap();
 
-        // Loading automatically rolls back to the verified `.bak` (env1) and heals primary
-        let recovered = storage.load_envelope().unwrap().unwrap();
-        assert_eq!(recovered.ciphertext_b64, env1.ciphertext_b64);
+        // Loading recovers the latest synced `.bak` (env2) and marks `from_backup = true`
+        let (recovered, from_backup) = storage.load_envelope_with_source().unwrap().unwrap();
+        assert!(from_backup);
+        assert_eq!(recovered.ciphertext_b64, env2.ciphertext_b64);
 
         // Ensure no stray .tmp files were left behind
         let tmp_count = fs::read_dir(dir.path())
@@ -373,6 +400,26 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(tmp_count, 0);
+    }
+
+    #[test]
+    fn archive_corrupted_files_preserves_both_primary_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = VaultStorage::new(dir.path().join("vault.dat"));
+        fs::write(storage.vault_path(), b"bad-primary").unwrap();
+        fs::write(storage.backup_path(), b"bad-backup").unwrap();
+
+        storage.archive_corrupted_files("12345").unwrap();
+        assert!(!storage.vault_path().exists());
+        assert!(!storage.backup_path().exists());
+        assert_eq!(
+            fs::read(dir.path().join("vault.dat.corrupted.12345")).unwrap(),
+            b"bad-primary"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("vault.dat.bak.corrupted.12345")).unwrap(),
+            b"bad-backup"
+        );
     }
 
     #[test]

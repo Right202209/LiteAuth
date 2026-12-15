@@ -228,14 +228,45 @@ pub struct UpdateAccountInput {
     pub pinned: bool,
 }
 
+/// Notice surfaced to the UI when the vault had to be recovered from `.bak`
+/// because the primary `vault.dat` was missing or corrupted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VaultRecoveryNotice {
+    pub recovered_at: u64,
+    pub account_count: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VaultStatus {
     pub initialized: bool,
     pub unlocked: bool,
+    pub corrupted: bool,
+    pub corruption_message: Option<String>,
+    pub recovery_notice: Option<VaultRecoveryNotice>,
     pub auth_mode: AuthMode,
     pub account_count: usize,
     pub portable_mode: bool,
     pub settings: VaultSettings,
+}
+
+/// Details about a single invalid entry skipped during batch or migration import.
+/// Never includes secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkippedImportItem {
+    /// 1-based index in the source batch or migration payload.
+    pub index: usize,
+    pub issuer: String,
+    pub name: String,
+    pub reason: String,
+}
+
+/// Result summary for a batch account import with optional invalid-entry skipping.
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchImportResult {
+    pub imported: Vec<AccountOtpView>,
+    pub duplicate_count: usize,
+    pub skipped_invalid: Vec<SkippedImportItem>,
 }
 
 /// Secret export response returned ONLY after explicit user confirmation (+ password verification).

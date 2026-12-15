@@ -82,10 +82,12 @@ pub fn run() {
                     if let Some(state) = window.app_handle().try_state::<AppState>() {
                         state.mark_popup_blur_hidden();
                     }
+                    let _ = window.emit("quick-popup-hidden", ());
                     let _ = window.hide();
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
+                    let _ = window.emit("quick-popup-hidden", ());
                     let _ = window.hide();
                 }
                 _ => {}
@@ -103,6 +105,7 @@ pub fn run() {
                         .unwrap_or(true);
                     if close_to_tray {
                         api.prevent_close();
+                        let _ = window.emit("main-window-hidden", ());
                         let _ = window.hide();
                     } else {
                         if let Some(state) = window.app_handle().try_state::<AppState>() {
@@ -124,6 +127,12 @@ pub fn run() {
             tauri_commands::list_quick_accounts,
             tauri_commands::add_account,
             tauri_commands::add_accounts_batch,
+            tauri_commands::add_accounts_batch_detailed,
+            tauri_commands::dismiss_recovery_notice,
+            tauri_commands::reset_corrupted_vault,
+            tauri_commands::recover_vault_from_backup,
+            tauri_commands::copy_plain_text,
+            tauri_commands::read_clipboard_text,
             tauri_commands::update_account,
             tauri_commands::delete_account,
             tauri_commands::reorder_accounts,
@@ -131,6 +140,7 @@ pub fn run() {
             tauri_commands::copy_account_otp,
             tauri_commands::reveal_account_secret,
             tauri_commands::parse_uri,
+            tauri_commands::parse_uri_detailed,
             tauri_commands::decode_qr_image_base64,
             tauri_commands::decode_qr_from_clipboard,
             tauri_commands::begin_screen_snip,

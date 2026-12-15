@@ -3,7 +3,9 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use zeroize::Zeroizing;
 
-use crate::commands::{AppState, CopyOtpResult, ParsedAccountPreview, SystemClockInfo};
+use crate::commands::{
+    AppState, CopyOtpResult, ParseUriReport, ParsedAccountPreview, SystemClockInfo,
+};
 use crate::error::{IpcError, LiteAuthError};
 use crate::qr::{ScreenCapturePreview, ScreenRegion};
 #[cfg(windows)]
@@ -15,8 +17,8 @@ use crate::system::tray::{
 #[cfg(windows)]
 use crate::system::windows_security::set_window_display_affinity;
 use crate::vault::model::{
-    AccountOtpView, AddAccountInput, RevealedAccountSecret, UpdateAccountInput, VaultSettings,
-    VaultStatus,
+    AccountOtpView, AddAccountInput, BatchImportResult, RevealedAccountSecret, UpdateAccountInput,
+    VaultSettings, VaultStatus,
 };
 
 fn require_main_window(window: &WebviewWindow) -> Result<(), IpcError> {
@@ -124,6 +126,91 @@ pub fn add_accounts_batch(
 }
 
 #[tauri::command]
+pub fn add_accounts_batch_detailed(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    inputs: Vec<AddAccountInput>,
+    skip_invalid: bool,
+) -> Result<BatchImportResult, IpcError> {
+    require_main_window(&window)?;
+    let res = state.add_accounts_batch_detailed(inputs, skip_invalid);
+    emit_pending_lock_if_needed(&app, &state);
+    let report = res?;
+    if !report.imported.is_empty() {
+        let _ = app.emit("vault-updated", ());
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn dismiss_recovery_notice(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), IpcError> {
+    require_main_window(&window)?;
+    state.dismiss_recovery_notice()
+}
+
+#[tauri::command]
+pub fn reset_corrupted_vault(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<VaultStatus, IpcError> {
+    require_main_window(&window)?;
+    let status = state.reset_corrupted_vault()?;
+    if status.unlocked {
+        let _ = apply_runtime_settings(&app, &window, &status.settings, status.portable_mode);
+        let _ = app.emit("vault-unlocked", ());
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn recover_vault_from_backup(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    backup_base64: String,
+    passphrase: String,
+) -> Result<VaultStatus, IpcError> {
+    require_main_window(&window)?;
+    let passphrase = Zeroizing::new(passphrase);
+    let status = state.recover_vault_from_backup(&backup_base64, &passphrase)?;
+    if status.unlocked {
+        let _ = apply_runtime_settings(&app, &window, &status.settings, status.portable_mode);
+        let _ = app.emit("vault-unlocked", ());
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn copy_plain_text(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), IpcError> {
+    require_main_window(&window)?;
+    let res = state.copy_plain_text(&text);
+    emit_pending_lock_if_needed(&app, &state);
+    res
+}
+
+#[tauri::command]
+pub fn read_clipboard_text(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, IpcError> {
+    require_main_window(&window)?;
+    let res = state.read_clipboard_text();
+    emit_pending_lock_if_needed(&app, &state);
+    res
+}
+
+#[tauri::command]
 pub fn update_account(
     app: AppHandle,
     window: WebviewWindow,
@@ -216,6 +303,20 @@ pub fn parse_uri(
     require_main_window(&window)?;
     let raw_uri = Zeroizing::new(raw_uri);
     let res = state.parse_uri(&raw_uri);
+    emit_pending_lock_if_needed(&app, &state);
+    res
+}
+
+#[tauri::command]
+pub fn parse_uri_detailed(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    raw_uri: String,
+) -> Result<ParseUriReport, IpcError> {
+    require_main_window(&window)?;
+    let raw_uri = Zeroizing::new(raw_uri);
+    let res = state.parse_uri_detailed(&raw_uri);
     emit_pending_lock_if_needed(&app, &state);
     res
 }
@@ -365,6 +466,7 @@ pub fn set_always_on_top(
 pub fn hide_window(app: AppHandle, window: WebviewWindow) -> Result<(), IpcError> {
     if window.label() == MAIN_WINDOW_LABEL {
         persist_main_window_geometry(&app);
+        let _ = window.emit("main-window-hidden", ());
     }
     window
         .hide()

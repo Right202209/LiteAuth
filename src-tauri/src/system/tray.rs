@@ -197,6 +197,7 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = win.emit("main-window-shown", ());
     }
 }
 
@@ -206,17 +207,20 @@ pub fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
         let minimized = win.is_minimized().unwrap_or(false);
         if visible && !minimized {
             persist_main_window_geometry(app);
+            let _ = win.emit("main-window-hidden", ());
             let _ = win.hide();
         } else {
             let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_focus();
+            let _ = win.emit("main-window-shown", ());
         }
     }
 }
 
 pub fn hide_quick_popup<R: Runtime>(app: &AppHandle<R>) {
     if let Some(popup) = app.get_webview_window(QUICK_POPUP_LABEL) {
+        let _ = popup.emit("quick-popup-hidden", ());
         let _ = popup.hide();
     }
 }
@@ -231,6 +235,7 @@ pub fn toggle_quick_popup<R: Runtime>(
     };
 
     if popup.is_visible().unwrap_or(false) {
+        let _ = popup.emit("quick-popup-hidden", ());
         let _ = popup.hide();
         return;
     }

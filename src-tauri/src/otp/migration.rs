@@ -5,12 +5,19 @@ use zeroize::Zeroizing;
 use crate::error::{LiteAuthError, Result};
 use crate::otp::uri::ParsedOtpAccount;
 use crate::otp::{encode_base32_secret, OtpAlgorithm, OtpType, DEFAULT_PERIOD};
+use crate::vault::model::SkippedImportItem;
 
 /// Maximum decoded migration payload size (256 KiB) to guard against malformed inputs.
 const MAX_MIGRATION_BYTES: usize = 256 * 1024;
 const MAX_MIGRATION_URI_LEN: usize = 512 * 1024;
 const MAX_MIGRATION_B64_LEN: usize = 360 * 1024;
 const MAX_MIGRATION_ACCOUNTS: usize = 500;
+
+/// Detailed result of parsing a Google Authenticator migration payload.
+pub struct MigrationParseReport {
+    pub accounts: Vec<ParsedOtpAccount>,
+    pub skipped_invalid: Vec<SkippedImportItem>,
+}
 
 /// Parses a Google Authenticator export URI (`otpauth-migration://offline?data=...`)
 /// containing a Base64-encoded Protobuf `MigrationPayload`.
@@ -35,6 +42,19 @@ const MAX_MIGRATION_ACCOUNTS: usize = 500;
 /// }
 /// ```
 pub fn parse_migration_uri(raw_uri: &str) -> Result<Vec<ParsedOtpAccount>> {
+    let raw_bytes = decode_migration_uri_bytes(raw_uri)?;
+    decode_migration_payload(&raw_bytes)
+}
+
+/// Parses a Google Authenticator migration URI while collecting per-entry failures instead of
+/// aborting the entire batch on a single bad entry. Returns an error only if the outer payload is
+/// malformed or zero valid accounts could be decoded.
+pub fn parse_migration_uri_detailed(raw_uri: &str) -> Result<MigrationParseReport> {
+    let raw_bytes = decode_migration_uri_bytes(raw_uri)?;
+    decode_migration_payload_detailed(&raw_bytes)
+}
+
+fn decode_migration_uri_bytes(raw_uri: &str) -> Result<Zeroizing<Vec<u8>>> {
     let trimmed = raw_uri.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_MIGRATION_URI_LEN {
         return Err(LiteAuthError::InvalidMigrationData(
@@ -81,12 +101,35 @@ pub fn parse_migration_uri(raw_uri: &str) -> Result<Vec<ParsedOtpAccount>> {
         ));
     }
 
-    decode_migration_payload(&raw_bytes)
+    Ok(raw_bytes)
+}
+
+fn format_entry_label(index: usize, issuer: &str, name: &str) -> String {
+    match (issuer.is_empty(), name.is_empty()) {
+        (false, false) => format!("第 {index} 条（{issuer} / {name}）"),
+        (false, true) => format!("第 {index} 条（{issuer}）"),
+        (true, false) => format!("第 {index} 条（{name}）"),
+        (true, true) => format!("第 {index} 条"),
+    }
 }
 
 fn decode_migration_payload(bytes: &[u8]) -> Result<Vec<ParsedOtpAccount>> {
+    let report = decode_migration_payload_detailed(bytes)?;
+    if let Some(first_bad) = report.skipped_invalid.first() {
+        let label = format_entry_label(first_bad.index, &first_bad.issuer, &first_bad.name);
+        return Err(LiteAuthError::InvalidMigrationData(format!(
+            "{label}: {}",
+            first_bad.reason
+        )));
+    }
+    Ok(report.accounts)
+}
+
+fn decode_migration_payload_detailed(bytes: &[u8]) -> Result<MigrationParseReport> {
     let mut pos = 0;
     let mut accounts = Vec::new();
+    let mut skipped_invalid = Vec::new();
+    let mut entry_index: usize = 0;
 
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
@@ -95,28 +138,57 @@ fn decode_migration_payload(bytes: &[u8]) -> Result<Vec<ParsedOtpAccount>> {
 
         match (field_number, wire_type) {
             (1, 2) => {
-                if accounts.len() >= MAX_MIGRATION_ACCOUNTS {
+                if entry_index >= MAX_MIGRATION_ACCOUNTS {
                     return Err(LiteAuthError::InvalidMigrationData(
                         "Too many accounts in migration payload".into(),
                     ));
                 }
+                entry_index += 1;
                 let sub = read_length_delimited(bytes, &mut pos)?;
-                accounts.push(decode_otp_parameters(sub)?);
+                match decode_otp_parameters(sub) {
+                    Ok(acc) => accounts.push(acc),
+                    Err((issuer, name, err)) => {
+                        skipped_invalid.push(SkippedImportItem {
+                            index: entry_index,
+                            issuer,
+                            name,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
             }
             _ => skip_field(bytes, &mut pos, wire_type)?,
         }
     }
 
-    if accounts.is_empty() {
+    if entry_index == 0 {
         return Err(LiteAuthError::InvalidMigrationData(
             "Migration payload contains no accounts".into(),
         ));
     }
 
-    Ok(accounts)
+    if accounts.is_empty() {
+        if let Some(first_bad) = skipped_invalid.first() {
+            let label = format_entry_label(first_bad.index, &first_bad.issuer, &first_bad.name);
+            return Err(LiteAuthError::InvalidMigrationData(format!(
+                "{label}: {}",
+                first_bad.reason
+            )));
+        }
+        return Err(LiteAuthError::InvalidMigrationData(
+            "Migration payload contains no valid accounts".into(),
+        ));
+    }
+
+    Ok(MigrationParseReport {
+        accounts,
+        skipped_invalid,
+    })
 }
 
-fn decode_otp_parameters(bytes: &[u8]) -> Result<ParsedOtpAccount> {
+fn decode_otp_parameters(
+    bytes: &[u8],
+) -> std::result::Result<ParsedOtpAccount, (String, String, LiteAuthError)> {
     let mut pos = 0;
     let mut secret_bytes: Option<Zeroizing<Vec<u8>>> = None;
     let mut name = String::new();
@@ -125,88 +197,127 @@ fn decode_otp_parameters(bytes: &[u8]) -> Result<ParsedOtpAccount> {
     let mut digits: u8 = 6;
     let mut otp_type = OtpType::Totp;
     let mut counter: u64 = 0;
+    let mut first_err: Option<LiteAuthError> = None;
 
     while pos < bytes.len() {
-        let tag = read_varint(bytes, &mut pos)?;
+        let tag = match read_varint(bytes, &mut pos) {
+            Ok(t) => t,
+            Err(e) => return Err((issuer, name, e)),
+        };
         let field_number = tag >> 3;
         let wire_type = tag & 0x07;
 
         match (field_number, wire_type) {
             (1, 2) => {
-                let raw = read_length_delimited(bytes, &mut pos)?;
+                let raw = match read_length_delimited(bytes, &mut pos) {
+                    Ok(r) => r,
+                    Err(e) => return Err((issuer, name, e)),
+                };
                 secret_bytes = Some(Zeroizing::new(raw.to_vec()));
             }
             (2, 2) => {
-                let raw = read_length_delimited(bytes, &mut pos)?;
-                name = std::str::from_utf8(raw)
-                    .map_err(|_| {
-                        LiteAuthError::InvalidMigrationData("Invalid UTF-8 in name".into())
-                    })?
-                    .trim()
-                    .to_string();
+                let raw = match read_length_delimited(bytes, &mut pos) {
+                    Ok(r) => r,
+                    Err(e) => return Err((issuer, name, e)),
+                };
+                match std::str::from_utf8(raw) {
+                    Ok(s) => name = s.trim().to_string(),
+                    Err(_) if first_err.is_none() => {
+                        first_err = Some(LiteAuthError::InvalidMigrationData(
+                            "Invalid UTF-8 in name".into(),
+                        ));
+                    }
+                    Err(_) => {}
+                }
             }
             (3, 2) => {
-                let raw = read_length_delimited(bytes, &mut pos)?;
-                issuer = std::str::from_utf8(raw)
-                    .map_err(|_| {
-                        LiteAuthError::InvalidMigrationData("Invalid UTF-8 in issuer".into())
-                    })?
-                    .trim()
-                    .to_string();
-            }
-            (4, 0) => {
-                algorithm = match read_varint(bytes, &mut pos)? {
-                    0 | 1 => OtpAlgorithm::Sha1,
-                    2 => OtpAlgorithm::Sha256,
-                    3 => OtpAlgorithm::Sha512,
-                    _ => {
-                        return Err(LiteAuthError::InvalidMigrationData(
-                            "Unsupported algorithm in migration entry".into(),
+                let raw = match read_length_delimited(bytes, &mut pos) {
+                    Ok(r) => r,
+                    Err(e) => return Err((issuer, name, e)),
+                };
+                match std::str::from_utf8(raw) {
+                    Ok(s) => issuer = s.trim().to_string(),
+                    Err(_) if first_err.is_none() => {
+                        first_err = Some(LiteAuthError::InvalidMigrationData(
+                            "Invalid UTF-8 in issuer".into(),
                         ));
                     }
-                };
+                    Err(_) => {}
+                }
             }
-            (5, 0) => {
-                digits = match read_varint(bytes, &mut pos)? {
-                    0 | 1 => 6,
-                    2 => 8,
-                    _ => {
-                        return Err(LiteAuthError::InvalidMigrationData(
-                            "Unsupported digit count in migration entry".into(),
-                        ));
-                    }
-                };
+            (4, 0) => match read_varint(bytes, &mut pos) {
+                Ok(0 | 1) => algorithm = OtpAlgorithm::Sha1,
+                Ok(2) => algorithm = OtpAlgorithm::Sha256,
+                Ok(3) => algorithm = OtpAlgorithm::Sha512,
+                Ok(_) if first_err.is_none() => {
+                    first_err = Some(LiteAuthError::InvalidMigrationData(
+                        "Unsupported algorithm in migration entry".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => return Err((issuer, name, e)),
+            },
+            (5, 0) => match read_varint(bytes, &mut pos) {
+                Ok(0 | 1) => digits = 6,
+                Ok(2) => digits = 8,
+                Ok(_) if first_err.is_none() => {
+                    first_err = Some(LiteAuthError::InvalidMigrationData(
+                        "Unsupported digit count in migration entry".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => return Err((issuer, name, e)),
+            },
+            (6, 0) => match read_varint(bytes, &mut pos) {
+                Ok(1) => otp_type = OtpType::Hotp,
+                Ok(0 | 2) => otp_type = OtpType::Totp,
+                Ok(_) if first_err.is_none() => {
+                    first_err = Some(LiteAuthError::InvalidMigrationData(
+                        "Unsupported OTP type in migration entry".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => return Err((issuer, name, e)),
+            },
+            (7, 0) => match read_varint(bytes, &mut pos) {
+                Ok(v) => counter = v,
+                Err(e) => return Err((issuer, name, e)),
+            },
+            _ => {
+                if let Err(e) = skip_field(bytes, &mut pos, wire_type) {
+                    return Err((issuer, name, e));
+                }
             }
-            (6, 0) => {
-                otp_type = match read_varint(bytes, &mut pos)? {
-                    1 => OtpType::Hotp,
-                    0 | 2 => OtpType::Totp,
-                    _ => {
-                        return Err(LiteAuthError::InvalidMigrationData(
-                            "Unsupported OTP type in migration entry".into(),
-                        ));
-                    }
-                };
-            }
-            (7, 0) => {
-                counter = read_varint(bytes, &mut pos)?;
-            }
-            _ => skip_field(bytes, &mut pos, wire_type)?,
         }
     }
 
-    let raw_secret = secret_bytes.ok_or_else(|| {
-        LiteAuthError::InvalidMigrationData("Migration entry missing secret".into())
-    })?;
-    let secret = encode_base32_secret(&raw_secret)?;
-
-    // Google Authenticator sometimes stores "Issuer:account" in `name` when `issuer` is empty
+    // Normalize issuer/name before returning errors so diagnostics always carry clear labels
     if issuer.is_empty() {
         if let Some((prefix, rest)) = name.split_once(':') {
             issuer = prefix.trim().to_string();
             name = rest.trim().to_string();
         }
     }
+
+    if let Some(err) = first_err {
+        return Err((issuer, name, err));
+    }
+
+    let raw_secret = match secret_bytes {
+        Some(s) => s,
+        None => {
+            return Err((
+                issuer,
+                name,
+                LiteAuthError::InvalidMigrationData("Migration entry missing secret".into()),
+            ))
+        }
+    };
+    let secret = match encode_base32_secret(&raw_secret) {
+        Ok(s) => s,
+        Err(e) => return Err((issuer, name, e)),
+    };
+
     if name.is_empty() {
         name = if issuer.is_empty() {
             "Imported Account".to_string()
@@ -386,5 +497,50 @@ mod tests {
         assert!(parse_migration_uri("otpauth-migration://offline").is_err());
         assert!(parse_migration_uri("otpauth-migration://offline?data=!!!").is_err());
         assert!(parse_migration_uri("otpauth-migration://offline?data=").is_err());
+    }
+
+    #[test]
+    fn migration_detailed_reports_bad_entry_index_and_preserves_valid_entries() {
+        // Entry 1: valid
+        let mut entry1 = Vec::new();
+        encode_bytes_field(1, b"Hello!\xDE\xAD\xBE\xEF", &mut entry1);
+        encode_bytes_field(2, b"alice@example.com", &mut entry1);
+        encode_bytes_field(3, b"GitHub", &mut entry1);
+
+        // Entry 2: missing secret (bad)
+        let mut entry2 = Vec::new();
+        encode_bytes_field(2, b"broken@example.com", &mut entry2);
+        encode_bytes_field(3, b"BrokenSvc", &mut entry2);
+
+        // Entry 3: valid
+        let mut entry3 = Vec::new();
+        encode_bytes_field(1, b"1234567890", &mut entry3);
+        encode_bytes_field(2, b"bob@example.com", &mut entry3);
+        encode_bytes_field(3, b"AWS", &mut entry3);
+
+        let mut payload = Vec::new();
+        encode_bytes_field(1, &entry1, &mut payload);
+        encode_bytes_field(1, &entry2, &mut payload);
+        encode_bytes_field(1, &entry3, &mut payload);
+
+        let b64 = BASE64.encode(&payload);
+        let uri = format!(
+            "otpauth-migration://offline?data={}",
+            url::form_urlencoded::byte_serialize(b64.as_bytes()).collect::<String>()
+        );
+
+        // Strict parse includes entry index and issuer/name in error
+        let err = parse_migration_uri(&uri).unwrap_err().to_string();
+        assert!(err.contains("第 2 条"));
+        assert!(err.contains("BrokenSvc"));
+        assert!(err.contains("broken@example.com"));
+
+        // Detailed parse skips bad entry #2 and preserves entries #1 and #3
+        let report = parse_migration_uri_detailed(&uri).unwrap();
+        assert_eq!(report.accounts.len(), 2);
+        assert_eq!(report.skipped_invalid.len(), 1);
+        assert_eq!(report.skipped_invalid[0].index, 2);
+        assert_eq!(report.skipped_invalid[0].issuer, "BrokenSvc");
+        assert_eq!(report.skipped_invalid[0].name, "broken@example.com");
     }
 }
