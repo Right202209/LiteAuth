@@ -173,6 +173,21 @@ describe('QuickPopup', () => {
     vi.restoreAllMocks();
   });
 
+  it('ignores IME keys and scrolls keyboard selection into view', async () => {
+    const { api, copiedIds } = createPopupMockApi({ accounts: SAMPLE_ACCOUNTS });
+    render(<QuickPopup api={api} />);
+    const rows = await screen.findAllByRole('option');
+    const input = screen.getByLabelText('搜索软件名或账号');
+    rows[1].scrollIntoView = vi.fn();
+    fireEvent.keyDown(input, { key: 'ArrowDown', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(rows[0]).toHaveAttribute('aria-selected', 'true');
+    expect(copiedIds).toEqual([]);
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(rows[1]).toHaveAttribute('aria-selected', 'true');
+    expect(rows[1].scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
+  });
+
   it('filters by issuer, navigates via keyboard, copies OTP and auto-hides popup', async () => {
     const user = userEvent.setup();
     const { api, copiedIds, hideQuickPopup } = createPopupMockApi({ accounts: SAMPLE_ACCOUNTS });

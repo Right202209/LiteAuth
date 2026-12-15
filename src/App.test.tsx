@@ -408,50 +408,90 @@ describe('LiteAuth App flows', () => {
     expect(screen.getByTestId('otp-code-a1')).toHaveTextContent('••• •••');
   });
 
+  const keyboardAccounts: AccountOtpView[] = [
+    {
+      id: 'a1',
+      issuer: 'GitHub',
+      name: 'one',
+      note: '',
+      otp_type: 'totp',
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      counter: 0,
+      pinned: false,
+      order: 0,
+      last_used_at: 0,
+      created_at: 1,
+      updated_at: 1,
+      code: '111111',
+      remaining_ms: 25_000,
+      period_ms: 30_000,
+      is_expiring: false,
+    },
+    {
+      id: 'a2',
+      issuer: 'AWS',
+      name: 'two',
+      note: '',
+      otp_type: 'totp',
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      counter: 0,
+      pinned: false,
+      order: 1,
+      last_used_at: 0,
+      created_at: 2,
+      updated_at: 2,
+      code: '222222',
+      remaining_ms: 25_000,
+      period_ms: 30_000,
+      is_expiring: false,
+    },
+  ];
+
+  it('moves focus with selection and leaves Enter on buttons alone', async () => {
+    const user = userEvent.setup();
+    const { api, copiedIds } = createMockApi(keyboardAccounts);
+    render(<App api={api} />);
+    const first = await screen.findByTestId('account-card-a1');
+    const second = screen.getByTestId('account-card-a2');
+    second.scrollIntoView = vi.fn();
+    await user.click(first);
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(second).toHaveFocus();
+    expect(second.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
+    expect(copiedIds).toEqual(['a1', 'a2']);
+    const pin = screen.getByRole('button', { name: '窗口置顶' });
+    pin.focus();
+    await user.keyboard('{Enter}');
+    expect(pin).toHaveAttribute('aria-pressed', 'true');
+    expect(copiedIds).toHaveLength(2);
+  });
+
+  it('refocuses search and only copies visible matches outside IME composition', async () => {
+    const user = userEvent.setup();
+    const { api, copiedIds } = createMockApi(keyboardAccounts);
+    render(<App api={api} />);
+    await user.click(await screen.findByTestId('account-card-a1'));
+    await user.keyboard('{Control>}f{/Control}');
+    const input = screen.getByLabelText('搜索账号');
+    await user.type(input, 'AWS');
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(copiedIds).toEqual(['a1']);
+    input.blur();
+    await user.keyboard('{Enter}{Control>}f{/Control}');
+    expect(input).toHaveFocus();
+    expect(copiedIds).toEqual(['a1', 'a2']);
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(input).toHaveFocus();
+    expect(copiedIds).toEqual(['a1', 'a2', 'a2']);
+  });
+
   it('supports keyboard shortcuts, always-on-top toggle, pinning, and drag-and-drop reorder', async () => {
     const user = userEvent.setup();
-    const { api, copiedIds, getAccounts } = createMockApi([
-      {
-        id: 'a1',
-        issuer: 'GitHub',
-        name: 'one',
-        note: '',
-        otp_type: 'totp',
-        algorithm: 'SHA1',
-        digits: 6,
-        period: 30,
-        counter: 0,
-        pinned: false,
-        order: 0,
-        last_used_at: 0,
-        created_at: 1,
-        updated_at: 1,
-        code: '111111',
-        remaining_ms: 25_000,
-        period_ms: 30_000,
-        is_expiring: false,
-      },
-      {
-        id: 'a2',
-        issuer: 'AWS',
-        name: 'two',
-        note: '',
-        otp_type: 'totp',
-        algorithm: 'SHA1',
-        digits: 6,
-        period: 30,
-        counter: 0,
-        pinned: false,
-        order: 1,
-        last_used_at: 0,
-        created_at: 2,
-        updated_at: 2,
-        code: '222222',
-        remaining_ms: 25_000,
-        period_ms: 30_000,
-        is_expiring: false,
-      },
-    ]);
+    const { api, copiedIds, getAccounts } = createMockApi(keyboardAccounts);
     render(<App api={api} />);
 
     expect(await screen.findByText('GitHub (one)')).toBeInTheDocument();
@@ -501,5 +541,49 @@ describe('LiteAuth App flows', () => {
     fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
     await user.type(screen.getByLabelText('搜索账号'), 'zzzz-no-match');
     expect(await screen.findByText('未找到匹配的账号')).toBeInTheDocument();
+  });
+
+  it('switches header title between LiteAuth and Base64 decoder view', async () => {
+    const user = userEvent.setup();
+    const { api } = createMockApi(keyboardAccounts);
+    render(<App api={api} />);
+
+    expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent('LiteAuth');
+    expect(screen.getByRole('button', { name: '搜索' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '添加账号' })).toBeInTheDocument();
+
+    // Open title switcher and dismiss with Escape -> restores focus to trigger
+    const switcher = screen.getByRole('button', { name: /当前视图：LiteAuth/ });
+    await user.click(switcher);
+    expect(screen.getByRole('menu', { name: '视图切换菜单' })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: '视图切换菜单' })).not.toBeInTheDocument();
+    expect(switcher).toHaveFocus();
+
+    // Open switcher and navigate with ArrowDown + Enter to Base64 解码 view
+    await user.click(switcher);
+    await user.keyboard('{ArrowDown}{Enter}');
+
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Base64 解码');
+    expect(screen.queryByRole('button', { name: '搜索' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '添加账号' })).not.toBeInTheDocument();
+
+    // Ctrl+F / Ctrl+N should not open 2FA search or add modal while in Base64 view
+    fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
+    expect(screen.queryByLabelText('搜索账号')).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
+    expect(screen.queryByRole('dialog', { name: '添加 2FA 账号' })).not.toBeInTheDocument();
+
+    // Decode a Base64 payload inside the switched view
+    await user.type(screen.getByLabelText('Base64 输入'), 'SGVsbG8=');
+    expect(screen.getByTestId('base64-output')).toHaveTextContent('Hello');
+
+    // Switch back to LiteAuth 2FA list
+    await user.click(screen.getByRole('button', { name: /当前视图：Base64 解码/ }));
+    await user.click(screen.getByRole('menuitemradio', { name: /LiteAuth/ }));
+
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('LiteAuth');
+    expect(await screen.findByText('GitHub (one)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '添加账号' })).toBeInTheDocument();
   });
 });

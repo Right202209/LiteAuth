@@ -79,12 +79,15 @@ export const AccountCard: React.FC<AccountCardProps> = ({
       tabIndex={0}
       draggable={draggableEnabled}
       data-testid={`account-card-${account.id}`}
+      onFocus={(e) => {
+        if (e.target === e.currentTarget) onSelect();
+      }}
       onClick={handleCardClick}
       onContextMenu={handleContextMenu}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       onKeyDown={(e) => {
-        if (e.target !== e.currentTarget) {
+        if (e.nativeEvent.isComposing || e.target !== e.currentTarget) {
           return;
         }
         if (e.key === 'Enter' || e.key === ' ') {

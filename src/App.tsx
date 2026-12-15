@@ -16,7 +16,8 @@ import { filterAccounts, formatIpcError } from './utils/format';
 import { useTheme } from './hooks/useTheme';
 import { useOtpClock } from './hooks/useOtpClock';
 import { useAutoLock } from './hooks/useAutoLock';
-import { TopBar } from './components/TopBar';
+import { TopBar, type AppView } from './components/TopBar';
+import { Base64DecoderView } from './components/Base64DecoderView';
 import { AccountCard } from './components/AccountCard';
 import { EmptyState } from './components/EmptyState';
 import { FabMenu, type AddMode } from './components/FabMenu';
@@ -49,6 +50,9 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   });
   const [loading, setLoading] = useState(true);
   const [accounts, setAccounts] = useState<AccountOtpView[]>([]);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLElement>(null);
+  const [activeView, setActiveView] = useState<AppView>('authenticator');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -100,6 +104,7 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   const resetUiOnLock = useCallback(() => {
     refreshSeqRef.current += 1;
     setAccounts([]);
+    setActiveView('authenticator');
     setEditModal(null);
     setAddModal(null);
     setDeleteTarget(null);
@@ -129,6 +134,21 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
       }
     }
   }, [api, resetUiOnLock, showToast]);
+
+  const handleViewChange = useCallback(
+    (view: AppView) => {
+      setActiveView(view);
+      if (view !== 'authenticator') {
+        setSearchOpen(false);
+        setSearchQuery('');
+        setContextMenu(null);
+        setSelectedId(null);
+      } else {
+        void refreshAccounts();
+      }
+    },
+    [refreshAccounts],
+  );
 
   const syncVaultState = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
@@ -216,6 +236,7 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
             return;
           }
           if (action === 'add') {
+            setActiveView('authenticator');
             setSettingsOpen(false);
             setAddModal({ mode: 'manual' });
           } else if (action === 'settings') {
@@ -233,7 +254,18 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
 
   useTheme(status.settings.theme);
 
-  const nowMs = useOtpClock(accounts, status.unlocked, refreshAccounts);
+  const nowMs = useOtpClock(
+    accounts,
+    status.unlocked && activeView === 'authenticator',
+    refreshAccounts,
+  );
+
+  const anyModalOpen =
+    Boolean(addModal) ||
+    Boolean(editModal) ||
+    Boolean(deleteTarget) ||
+    settingsOpen ||
+    Boolean(snipPreview);
 
   useAutoLock(
     status.unlocked && status.auth_mode === 'master_password',
@@ -247,6 +279,10 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     () => filterAccounts(accounts, searchQuery),
     [accounts, searchQuery],
   );
+
+  const activeId = visibleAccounts.some((account) => account.id === selectedId)
+    ? selectedId
+    : searchQuery.trim() ? visibleAccounts[0]?.id ?? null : null;
 
   const handleCopyAccount = useCallback(
     async (id: string) => {
@@ -281,29 +317,24 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   // Global in-window keyboard shortcuts (PRD 3.3)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!status.unlocked) {
+      if (!status.unlocked || e.defaultPrevented || e.isComposing) {
         return;
       }
 
       const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
       const inInput = activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select';
-      const anyModalOpen =
-        Boolean(addModal) ||
-        Boolean(editModal) ||
-        Boolean(deleteTarget) ||
-        settingsOpen ||
-        Boolean(snipPreview);
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-        if (!anyModalOpen) {
+        if (activeView === 'authenticator' && !anyModalOpen) {
           e.preventDefault();
           setSearchOpen(true);
+          searchInputRef.current?.focus();
         }
         return;
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
-        if (!anyModalOpen) {
+        if (activeView === 'authenticator' && !anyModalOpen) {
           e.preventDefault();
           setAddModal({ mode: 'manual' });
         }
@@ -318,7 +349,13 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && !inInput && !anyModalOpen) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === 'v' &&
+        activeView === 'authenticator' &&
+        !inInput &&
+        !anyModalOpen
+      ) {
         e.preventDefault();
         void handleClipboardQrShortcut();
         return;
@@ -341,28 +378,42 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
         } else if (searchOpen) {
           setSearchQuery('');
           setSearchOpen(false);
+        } else if (activeView !== 'authenticator' && inInput) {
+          (document.activeElement as HTMLElement | null)?.blur();
         } else {
           void api.hideWindow().catch(() => undefined);
         }
         return;
       }
 
-      if (anyModalOpen || inInput || visibleAccounts.length === 0) {
+      if (activeView !== 'authenticator') {
+        return;
+      }
+
+      const searching = document.activeElement === searchInputRef.current;
+      if (
+        anyModalOpen || contextMenu || (inInput && !searching) ||
+        (e.target instanceof Element && e.target.closest('button, a, [contenteditable]')) ||
+        visibleAccounts.length === 0
+      ) {
         return;
       }
 
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        const currentIdx = visibleAccounts.findIndex((a) => a.id === selectedId);
+        const currentIdx = visibleAccounts.findIndex((a) => a.id === activeId);
         const delta = e.key === 'ArrowDown' ? 1 : -1;
         const nextIdx =
           currentIdx < 0
             ? 0
             : (currentIdx + delta + visibleAccounts.length) % visibleAccounts.length;
         setSelectedId(visibleAccounts[nextIdx].id);
-      } else if (e.key === 'Enter' && selectedId) {
+        const card = listRef.current?.querySelectorAll<HTMLElement>('[role="listitem"]')[nextIdx];
+        if (!searching) card?.focus({ preventScroll: true });
+        card?.scrollIntoView?.({ block: 'nearest' });
+      } else if (e.key === 'Enter' && activeId) {
         e.preventDefault();
-        void handleCopyAccount(selectedId);
+        void handleCopyAccount(activeId);
       }
     };
 
@@ -371,15 +422,17 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   }, [
     status.unlocked,
     status.auth_mode,
+    anyModalOpen,
     addModal,
     editModal,
     deleteTarget,
     settingsOpen,
     snipPreview,
     contextMenu,
+    activeView,
     searchOpen,
     visibleAccounts,
-    selectedId,
+    activeId,
     api,
     handleLock,
     handleCopyAccount,
@@ -578,67 +631,80 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   return (
     <div className="app-shell">
       <TopBar
+        activeView={activeView}
+        searchInputRef={searchInputRef}
         searchQuery={searchQuery}
         searchOpen={searchOpen}
+        modalOpen={anyModalOpen}
         alwaysOnTop={status.settings.always_on_top}
         canLock={status.auth_mode === 'master_password'}
+        onViewChange={handleViewChange}
         onSearchOpenChange={setSearchOpen}
-        onSearchChange={setSearchQuery}
+        onSearchChange={(query) => {
+          setSearchQuery(query);
+          setSelectedId(null);
+        }}
         onToggleAlwaysOnTop={() => void handleToggleAlwaysOnTop()}
         onOpenSettings={() => setSettingsOpen(true)}
         onLock={() => void handleLock()}
       />
 
-      <main className="account-list" role="list" aria-label="2FA 账号列表">
-        {visibleAccounts.length === 0 ? (
-          <EmptyState
-            hasSearchQuery={searchQuery.trim().length > 0}
-            onAddClick={() => setAddModal({ mode: 'manual' })}
-          />
-        ) : (
-          visibleAccounts.map((acc) => {
-            const draggedAcc = dragId ? accounts.find((a) => a.id === dragId) : undefined;
-            const canAcceptDrop =
-              searchQuery.trim().length === 0 &&
-              Boolean(draggedAcc) &&
-              draggedAcc?.id !== acc.id &&
-              draggedAcc?.pinned === acc.pinned;
-            return (
-              <AccountCard
-                key={acc.id}
-                account={acc}
-                nowMs={nowMs}
-                selected={selectedId === acc.id}
-                privacyMask={status.settings.privacy_mask}
-                draggableEnabled={searchQuery.trim().length === 0}
-                isDragging={dragId === acc.id}
-                isDragOver={dragOverId === acc.id && canAcceptDrop}
-                onSelect={() => setSelectedId(acc.id)}
-                onCopy={() => void handleCopyAccount(acc.id)}
-                onIncrementHotp={() => void handleIncrementHotp(acc.id)}
-                onOpenContextMenu={(x, y) => setContextMenu({ account: acc, x, y })}
-                onDragStart={() => setDragId(acc.id)}
-                onDragOver={(e) => {
-                  if (canAcceptDrop) {
-                    e.preventDefault();
-                    setDragOverId(acc.id);
-                  }
-                }}
-                onDrop={() => void handleDropReorder(acc.id)}
-                onDragEnd={() => {
-                  setDragId(null);
-                  setDragOverId(null);
-                }}
+      {activeView === 'base64' ? (
+        <Base64DecoderView onNotify={showToast} />
+      ) : (
+        <>
+          <main ref={listRef} className="account-list" role="list" aria-label="2FA 账号列表">
+            {visibleAccounts.length === 0 ? (
+              <EmptyState
+                hasSearchQuery={searchQuery.trim().length > 0}
+                onAddClick={() => setAddModal({ mode: 'manual' })}
               />
-            );
-          })
-        )}
-      </main>
+            ) : (
+              visibleAccounts.map((acc) => {
+                const draggedAcc = dragId ? accounts.find((a) => a.id === dragId) : undefined;
+                const canAcceptDrop =
+                  searchQuery.trim().length === 0 &&
+                  Boolean(draggedAcc) &&
+                  draggedAcc?.id !== acc.id &&
+                  draggedAcc?.pinned === acc.pinned;
+                return (
+                  <AccountCard
+                    key={acc.id}
+                    account={acc}
+                    nowMs={nowMs}
+                    selected={activeId === acc.id}
+                    privacyMask={status.settings.privacy_mask}
+                    draggableEnabled={searchQuery.trim().length === 0}
+                    isDragging={dragId === acc.id}
+                    isDragOver={dragOverId === acc.id && canAcceptDrop}
+                    onSelect={() => setSelectedId(acc.id)}
+                    onCopy={() => void handleCopyAccount(acc.id)}
+                    onIncrementHotp={() => void handleIncrementHotp(acc.id)}
+                    onOpenContextMenu={(x, y) => setContextMenu({ account: acc, x, y })}
+                    onDragStart={() => setDragId(acc.id)}
+                    onDragOver={(e) => {
+                      if (canAcceptDrop) {
+                        e.preventDefault();
+                        setDragOverId(acc.id);
+                      }
+                    }}
+                    onDrop={() => void handleDropReorder(acc.id)}
+                    onDragEnd={() => {
+                      setDragId(null);
+                      setDragOverId(null);
+                    }}
+                  />
+                );
+              })
+            )}
+          </main>
 
-      <FabMenu
-        onSelectMode={(mode) => setAddModal({ mode })}
-        onStartScreenSnip={() => void handleStartScreenSnip()}
-      />
+          <FabMenu
+            onSelectMode={(mode) => setAddModal({ mode })}
+            onStartScreenSnip={() => void handleStartScreenSnip()}
+          />
+        </>
+      )}
 
       {contextMenu && (
         <div

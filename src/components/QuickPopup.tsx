@@ -45,6 +45,7 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlocking, setUnlocking] = useState(false);
 
+  const listRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const unlockInputRef = useRef<HTMLInputElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -275,6 +276,7 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.defaultPrevented) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       if (query) {
@@ -289,12 +291,13 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
       return;
     }
 
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelectedIndex((prev) => (prev + 1) % visibleAccounts.length);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setSelectedIndex((prev) => (prev - 1 + visibleAccounts.length) % visibleAccounts.length);
+      const delta = e.key === 'ArrowDown' ? 1 : -1;
+      const next = (selectedIndex + delta + visibleAccounts.length) % visibleAccounts.length;
+      setSelectedIndex(next);
+      const row = listRef.current?.querySelectorAll<HTMLElement>('[role="option"]')[next];
+      row?.scrollIntoView?.({ block: 'nearest' });
     } else if (e.key === 'Enter') {
       // Never hijack Enter when the user explicitly focused an action button (footer / HOTP / lock)
       const targetEl = e.target as HTMLElement | null;
@@ -368,7 +371,7 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
             )}
           </header>
 
-          <main className="quick-popup-list" role="listbox" aria-label="快捷验证码列表">
+          <main ref={listRef} className="quick-popup-list" role="listbox" aria-label="快捷验证码列表">
             {accounts.length === 0 ? (
               <div className="quick-popup-empty">
                 <p>暂无账号</p>
@@ -403,7 +406,7 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
                     aria-selected={isSelected}
                     data-testid={`quick-row-${acc.id}`}
                     className={`quick-row${isSelected ? ' selected' : ''}${isCopied ? ' copied' : ''}`}
-                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onMouseMove={() => setSelectedIndex(idx)}
                     onClick={() => void handleCopyRow(acc.id)}
                   >
                     <div className="quick-row-meta">
