@@ -3,6 +3,7 @@ import {
   decodeBase64,
   formatBytesAsHex,
   MAX_BASE64_INPUT_CHARS,
+  sanitizeBase64Input,
   tryFormatJson,
 } from './base64';
 
@@ -82,12 +83,35 @@ describe('decodeBase64', () => {
     }
   });
 
-  it('rejects oversized inputs beyond MAX_BASE64_INPUT_CHARS', () => {
+  it('rejects oversized inputs beyond MAX_BASE64_INPUT_CHARS including newline floods', () => {
     const oversized = 'A'.repeat(MAX_BASE64_INPUT_CHARS + 4);
     const res = decodeBase64(oversized);
     expect(res.status).toBe('error');
     if (res.status === 'error') {
       expect(res.message).toContain('1 MB');
+    }
+
+    const newlineFlood = `QQ${'\n'.repeat(MAX_BASE64_INPUT_CHARS + 10)}QQ`;
+    expect(decodeBase64(newlineFlood).status).toBe('error');
+    expect(sanitizeBase64Input(newlineFlood).rejectedOversized).toBe(true);
+
+    // Excessive newlines within 1MB are collapsed so textarea never stalls
+    const mediumNewlines = `QQ${'\n'.repeat(5_000)}QQ`;
+    const sanitized = sanitizeBase64Input(mediumNewlines);
+    expect(sanitized.rejectedOversized).toBe(false);
+    expect(sanitized.collapsedWhitespace).toBe(true);
+    expect(sanitized.value).toBe('QQQQ');
+  });
+
+  it('pinpoints the exact offending character and 1-based position in long inputs', () => {
+    const input = `${'A'.repeat(100)}!${'A'.repeat(99)}`;
+    const res = decodeBase64(input);
+    expect(res.status).toBe('error');
+    if (res.status === 'error') {
+      expect(res.message).toContain('第 101 个字符');
+      expect(res.message).toContain('!');
+      expect(res.errorIndex).toBe(100);
+      expect(res.errorChar).toBe('!');
     }
   });
 
@@ -103,8 +127,9 @@ describe('decodeBase64', () => {
 });
 
 describe('formatBytesAsHex & tryFormatJson', () => {
-  it('formats byte arrays into spaced uppercase hex', () => {
+  it('formats byte arrays into spaced uppercase hex and supports maxBytes prefixing', () => {
     expect(formatBytesAsHex(new Uint8Array([0x00, 0x0a, 0xff]))).toBe('00 0A FF');
+    expect(formatBytesAsHex(new Uint8Array([0x00, 0x0a, 0xff]), 2)).toBe('00 0A');
     expect(formatBytesAsHex(new Uint8Array([]))).toBe('');
   });
 

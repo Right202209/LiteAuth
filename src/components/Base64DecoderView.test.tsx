@@ -1,7 +1,8 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Base64DecoderView } from './Base64DecoderView';
+import { MAX_BASE64_INPUT_CHARS } from '../utils/base64';
 
 function mockClipboard(readValue = 'SGVsbG8=') {
   const writeText = vi.fn<(_text: string) => Promise<void>>().mockResolvedValue(undefined);
@@ -110,5 +111,79 @@ describe('Base64DecoderView', () => {
     await user.clear(input);
     await user.type(input, 'AAAA');
     expect(screen.getByText(/包含非文本二进制字节/)).toBeInTheDocument();
+  });
+
+  it('uses backend clipboard callbacks when provided and shows char counter & error locator', async () => {
+    const user = userEvent.setup();
+    const onNotify = vi.fn();
+    const onCopyText = vi.fn().mockResolvedValue(undefined);
+    const onReadClipboardText = vi.fn().mockResolvedValue('SGVsbG8=');
+
+    render(
+      <Base64DecoderView
+        onNotify={onNotify}
+        onCopyText={onCopyText}
+        onReadClipboardText={onReadClipboardText}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: '粘贴' }));
+    expect(onReadClipboardText).toHaveBeenCalledTimes(1);
+    expect(await screen.findByTestId('base64-output')).toHaveTextContent('Hello');
+    expect(screen.getByTestId('base64-char-count')).toHaveTextContent('8 / 1,048,576 字符');
+
+    await user.click(screen.getByRole('button', { name: '复制结果' }));
+    expect(onCopyText).toHaveBeenCalledWith('Hello');
+    expect(onNotify).toHaveBeenCalledWith('已复制解码结果');
+
+    // Pinpoint offending character and locate it in textarea
+    const input = screen.getByLabelText('Base64 输入') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: 'AAAA!AAA' } });
+    expect(screen.getByRole('alert')).toHaveTextContent('第 5 个字符 "!" 无效');
+    await user.click(screen.getByRole('button', { name: '定位错误字符' }));
+    expect(input.selectionStart).toBe(4);
+    expect(input.selectionEnd).toBe(5);
+  });
+
+  it('guards against oversized paste and collapses excessive newlines cleanly', async () => {
+    const onNotify = vi.fn();
+    render(<Base64DecoderView onNotify={onNotify} />);
+    const input = screen.getByLabelText('Base64 输入');
+
+    // Paste exceeding 1MB is rejected before entering textarea
+    const oversized = 'A'.repeat(MAX_BASE64_INPUT_CHARS + 100);
+    fireEvent.paste(input, {
+      clipboardData: { getData: () => oversized },
+    });
+    expect(input).toHaveValue('');
+    expect(screen.getByRole('alert')).toHaveTextContent('1 MB 上限');
+
+    // Paste with thousands of newlines collapses whitespace and decodes cleanly ("QUFB" -> "AAA")
+    const newlinePayload = `QU${'\n'.repeat(3_000)}FB`;
+    fireEvent.paste(input, {
+      clipboardData: { getData: () => newlinePayload },
+    });
+    expect(input).toHaveValue('QUFB');
+    await waitFor(() => {
+      expect(screen.getByTestId('base64-output')).toHaveTextContent('AAA');
+    });
+  });
+
+  it('truncates large Hex preview while copying full content on demand', async () => {
+    const user = userEvent.setup();
+    const onCopyText = vi.fn().mockResolvedValue(undefined);
+    // 16,000 Base64 chars -> 12,000 bytes (> 8,192 hex preview byte limit)
+    const largeBase64 = 'QUJD'.repeat(4_000);
+    render(<Base64DecoderView onNotify={vi.fn()} onCopyText={onCopyText} />);
+
+    fireEvent.change(screen.getByLabelText('Base64 输入'), { target: { value: largeBase64 } });
+    await user.click(screen.getByRole('tab', { name: 'Hex 十六进制' }));
+
+    expect(await screen.findByTestId('base64-preview-notice')).toHaveTextContent('8,192 字节');
+    await user.click(screen.getByRole('button', { name: '复制结果' }));
+    expect(onCopyText).toHaveBeenCalledTimes(1);
+    const copiedHex = onCopyText.mock.calls[0][0] as string;
+    // Full 12,000 bytes formatted as "XX XX ..." -> 12,000 * 3 - 1 chars
+    expect(copiedHex.length).toBe(12_000 * 3 - 1);
   });
 });

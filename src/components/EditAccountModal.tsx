@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type {
   AccountOtpView,
   AuthMode,
@@ -6,6 +6,7 @@ import type {
   UpdateAccountInput,
 } from '../types/otp';
 import { formatIpcError } from '../utils/format';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { CloseIcon } from './Icons';
 
 interface EditAccountModalProps {
@@ -25,6 +26,9 @@ export const EditAccountModal: React.FC<EditAccountModalProps> = ({
   onSave,
   onRevealSecret,
 }) => {
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(modalRef);
+
   const [issuer, setIssuer] = useState(account.issuer);
   const [name, setName] = useState(account.name);
   const [note, setNote] = useState(account.note);
@@ -36,8 +40,10 @@ export const EditAccountModal: React.FC<EditAccountModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitSave = async () => {
+    if (submitting) {
+      return;
+    }
     setError(null);
     if (!issuer.trim() && !name.trim()) {
       setError('发行方与账号名不能同时为空');
@@ -60,6 +66,11 @@ export const EditAccountModal: React.FC<EditAccountModalProps> = ({
     }
   };
 
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitSave();
+  };
+
   const handleConfirmReveal = async () => {
     setError(null);
     setSubmitting(true);
@@ -79,7 +90,7 @@ export const EditAccountModal: React.FC<EditAccountModalProps> = ({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="编辑账号">
-      <div className="modal-card">
+      <div ref={modalRef} className="modal-card" tabIndex={-1}>
         <div className="modal-header">
           <h2>编辑账号</h2>
           <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}>
@@ -137,6 +148,8 @@ export const EditAccountModal: React.FC<EditAccountModalProps> = ({
                 onChange={(e) => setPinned(e.target.checked)}
               />
             </label>
+            {/* Hidden submit button enables native Enter-key form submission in multi-input forms */}
+            <button type="submit" tabIndex={-1} aria-hidden="true" className="sr-only" />
           </form>
 
           <div className="settings-section" style={{ borderTop: '1px solid var(--color-divider)', paddingTop: 12 }}>
@@ -208,10 +221,10 @@ export const EditAccountModal: React.FC<EditAccountModalProps> = ({
             取消
           </button>
           <button
-            type="submit"
-            form="edit-account-form"
+            type="button"
             className="btn btn-primary"
             disabled={submitting}
+            onClick={() => void submitSave()}
           >
             保存修改
           </button>

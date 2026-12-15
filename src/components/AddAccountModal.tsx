@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type {
   AddAccountInput,
+  BatchImportResult,
   OtpAlgorithm,
   OtpType,
   ParsedAccountPreview,
+  ParseUriReport,
+  SkippedImportItem,
 } from '../types/otp';
 import type { AddMode } from './FabMenu';
 import {
@@ -12,6 +15,7 @@ import {
   normalizeSecretPreview,
   validateBase32SecretInput,
 } from '../utils/format';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { CloseIcon } from './Icons';
 
 interface AddAccountModalProps {
@@ -20,7 +24,9 @@ interface AddAccountModalProps {
   onClose: () => void;
   onAddSingle: (input: AddAccountInput) => Promise<void>;
   onAddBatch: (inputs: AddAccountInput[]) => Promise<void>;
+  onAddBatchDetailed?: (inputs: AddAccountInput[], skipInvalid: boolean) => Promise<BatchImportResult>;
   onParseUri: (uri: string) => Promise<ParsedAccountPreview[]>;
+  onParseUriDetailed?: (uri: string) => Promise<ParseUriReport>;
   onDecodeQrImage: (base64: string) => Promise<ParsedAccountPreview[]>;
   onDecodeClipboardQr: () => Promise<ParsedAccountPreview[]>;
   onImportBackup: (base64: string, passphrase: string, replace: boolean) => Promise<number>;
@@ -32,11 +38,16 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
   onClose,
   onAddSingle,
   onAddBatch,
+  onAddBatchDetailed,
   onParseUri,
+  onParseUriDetailed,
   onDecodeQrImage,
   onDecodeClipboardQr,
   onImportBackup,
 }) => {
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(modalRef);
+
   const singlePreview = initialPreviews?.length === 1 ? initialPreviews[0] : null;
   const [mode, setMode] = useState<AddMode>(
     (initialPreviews?.length ?? 0) > 1 ? 'batch' : singlePreview ? 'manual' : initialMode,
@@ -56,6 +67,9 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
   const [previews, setPreviews] = useState<ParsedAccountPreview[]>(
     (initialPreviews?.length ?? 0) > 1 ? initialPreviews ?? [] : [],
   );
+  const [parseSkippedItems, setParseSkippedItems] = useState<SkippedImportItem[]>([]);
+  const [submitSkippedItems, setSubmitSkippedItems] = useState<SkippedImportItem[]>([]);
+  const [skipInvalidOnBatch, setSkipInvalidOnBatch] = useState(false);
   const [backupBase64, setBackupBase64] = useState('');
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [replaceExisting, setReplaceExisting] = useState(false);
@@ -63,9 +77,16 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const applyParsedPreviews = (items: ParsedAccountPreview[]) => {
+  const skippedItems = [...parseSkippedItems, ...submitSkippedItems];
+
+  const applyParsedPreviews = (
+    items: ParsedAccountPreview[],
+    skipped: SkippedImportItem[] = [],
+  ) => {
     setError(null);
-    if (items.length === 1) {
+    setParseSkippedItems(skipped);
+    setSubmitSkippedItems([]);
+    if (items.length === 1 && skipped.length === 0) {
       const first = items[0];
       setIssuer(first.issuer);
       setName(first.name);
@@ -82,8 +103,10 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
     }
   };
 
-  const handleManualSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitManualForm = async () => {
+    if (submitting) {
+      return;
+    }
     setError(null);
     if (!name.trim()) {
       setError('请填写自定义账号名称');
@@ -117,6 +140,11 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
     }
   };
 
+  const handleManualSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitManualForm();
+  };
+
   const handleParseUri = async () => {
     setError(null);
     if (!uriText.trim()) {
@@ -125,8 +153,13 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
     }
     setSubmitting(true);
     try {
-      const items = await onParseUri(uriText.trim());
-      applyParsedPreviews(items);
+      if (onParseUriDetailed) {
+        const report = await onParseUriDetailed(uriText.trim());
+        applyParsedPreviews(report.accounts, report.skipped_invalid);
+      } else {
+        const items = await onParseUri(uriText.trim());
+        applyParsedPreviews(items);
+      }
     } catch (err) {
       setError(formatIpcError(err));
     } finally {
@@ -165,27 +198,43 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
     }
   };
 
-  const handleConfirmBatch = async () => {
+  const handleConfirmBatch = async (overrideSkipInvalid?: boolean) => {
     if (previews.length === 0) {
       return;
     }
+    const skip = overrideSkipInvalid ?? skipInvalidOnBatch;
     setError(null);
     setSubmitting(true);
     try {
-      await onAddBatch(
-        previews.map((p) => ({
-          issuer: p.issuer,
-          name: p.name,
-          note: '',
-          secret: p.secret,
-          otp_type: p.otp_type,
-          algorithm: p.algorithm,
-          digits: p.digits,
-          period: p.period,
-          counter: p.counter,
-        })),
-      );
-      onClose();
+      const inputs: AddAccountInput[] = previews.map((p) => ({
+        issuer: p.issuer,
+        name: p.name,
+        note: '',
+        secret: p.secret,
+        otp_type: p.otp_type,
+        algorithm: p.algorithm,
+        digits: p.digits,
+        period: p.period,
+        counter: p.counter,
+      }));
+      if (onAddBatchDetailed) {
+        const report = await onAddBatchDetailed(inputs, skip);
+        if (report.imported.length > 0 && report.skipped_invalid.length === 0) {
+          onClose();
+        } else if (report.skipped_invalid.length > 0) {
+          setSubmitSkippedItems(report.skipped_invalid);
+          if (report.imported.length > 0) {
+            setPreviews([]);
+          } else {
+            setError(`共跳过 ${report.skipped_invalid.length} 条无效账号，未导入任何新账号`);
+          }
+        } else {
+          onClose();
+        }
+      } else {
+        await onAddBatch(inputs);
+        onClose();
+      }
     } catch (err) {
       setError(formatIpcError(err));
     } finally {
@@ -226,7 +275,7 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="添加 2FA 账号">
-      <div className="modal-card">
+      <div ref={modalRef} className="modal-card" tabIndex={-1}>
         <div className="modal-header">
           <h2>添加 2FA 账号</h2>
           <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}>
@@ -393,6 +442,8 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
                   </div>
                 </div>
               )}
+              {/* Hidden submit button enables native Enter-key form submission in multi-input forms */}
+              <button type="submit" tabIndex={-1} aria-hidden="true" className="sr-only" />
             </form>
           )}
 
@@ -445,6 +496,23 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
 
           {mode === 'batch' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {skippedItems.length > 0 && (
+                <div className="error-banner" role="status" data-testid="batch-skipped-summary">
+                  <strong>已跳过 {skippedItems.length} 条无效条目：</strong>
+                  <ul className="batch-skipped-list">
+                    {skippedItems.map((item, idx) => (
+                      <li key={`${item.index}-${idx}`}>
+                        第 {item.index} 条
+                        {item.issuer || item.name
+                          ? `（${formatAccountTitle(item.issuer, item.name)}）`
+                          : ''}
+                        ：{item.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {previews.length > 0 ? (
                 <>
                   <div className="info-box">
@@ -458,14 +526,39 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
                       </div>
                     ))}
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={submitting}
-                    onClick={handleConfirmBatch}
-                  >
-                    确认导入 {previews.length} 个账号
-                  </button>
+                  {onAddBatchDetailed && (
+                    <label className="checkbox-row">
+                      <span>遇到无效条目时自动跳过并导入其余账号</span>
+                      <input
+                        type="checkbox"
+                        checked={skipInvalidOnBatch}
+                        onChange={(e) => setSkipInvalidOnBatch(e.target.checked)}
+                      />
+                    </label>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={submitting}
+                      onClick={() => void handleConfirmBatch()}
+                    >
+                      确认导入 {previews.length} 个账号
+                    </button>
+                    {onAddBatchDetailed && error && !skipInvalidOnBatch && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={submitting}
+                        onClick={() => {
+                          setSkipInvalidOnBatch(true);
+                          void handleConfirmBatch(true);
+                        }}
+                      >
+                        跳过无效条目并导入其余
+                      </button>
+                    )}
+                  </div>
                 </>
               ) : (
                 <>
@@ -519,10 +612,10 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
           </button>
           {mode === 'manual' && (
             <button
-              type="submit"
-              form="manual-add-form"
+              type="button"
               className="btn btn-primary"
               disabled={submitting}
+              onClick={() => void submitManualForm()}
             >
               保存账号
             </button>

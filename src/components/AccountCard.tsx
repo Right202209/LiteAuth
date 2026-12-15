@@ -13,17 +13,18 @@ interface AccountCardProps {
   draggableEnabled: boolean;
   isDragging: boolean;
   isDragOver: boolean;
-  onSelect: () => void;
-  onCopy: () => void;
-  onIncrementHotp: () => void;
-  onOpenContextMenu: (x: number, y: number) => void;
-  onDragStart: () => void;
-  onDragOver: (e: React.DragEvent) => void;
-  onDrop: () => void;
+  canAcceptDrop: boolean;
+  onSelect: (id: string) => void;
+  onCopy: (id: string) => void;
+  onIncrementHotp: (id: string) => void;
+  onOpenContextMenu: (account: AccountOtpView, x: number, y: number) => void;
+  onDragStart: (id: string) => void;
+  onDragOver: (e: React.DragEvent, id: string, canAccept: boolean) => void;
+  onDrop: (id: string) => void;
   onDragEnd: () => void;
 }
 
-export const AccountCard: React.FC<AccountCardProps> = ({
+export const AccountCard: React.FC<AccountCardProps> = React.memo(({
   account,
   nowMs,
   selected,
@@ -31,6 +32,7 @@ export const AccountCard: React.FC<AccountCardProps> = ({
   draggableEnabled,
   isDragging,
   isDragOver,
+  canAcceptDrop,
   onSelect,
   onCopy,
   onIncrementHotp,
@@ -48,26 +50,26 @@ export const AccountCard: React.FC<AccountCardProps> = ({
   const remainingSeconds = Math.max(1, Math.ceil(countdown.remainingMs / 1_000));
 
   const handleCardClick = () => {
-    onSelect();
-    onCopy();
+    onSelect(account.id);
+    onCopy(account.id);
   };
 
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
-    onSelect();
-    onOpenContextMenu(e.clientX, e.clientY);
+    onSelect(account.id);
+    onOpenContextMenu(account, e.clientX, e.clientY);
   };
 
   const handleMenuButtonClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
-    onSelect();
+    onSelect(account.id);
     const rect = e.currentTarget.getBoundingClientRect();
-    onOpenContextMenu(Math.max(12, rect.right - 172), rect.bottom + 4);
+    onOpenContextMenu(account, Math.max(12, rect.right - 172), rect.bottom + 4);
   };
 
   const handleHotpRefresh = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
-    onIncrementHotp();
+    onIncrementHotp(account.id);
   };
 
   return (
@@ -79,8 +81,9 @@ export const AccountCard: React.FC<AccountCardProps> = ({
       tabIndex={0}
       draggable={draggableEnabled}
       data-testid={`account-card-${account.id}`}
+      data-account-id={account.id}
       onFocus={(e) => {
-        if (e.target === e.currentTarget) onSelect();
+        if (e.target === e.currentTarget) onSelect(account.id);
       }}
       onClick={handleCardClick}
       onContextMenu={handleContextMenu}
@@ -93,7 +96,7 @@ export const AccountCard: React.FC<AccountCardProps> = ({
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           e.stopPropagation();
-          onCopy();
+          onCopy(account.id);
         }
       }}
       onDragStart={(e) => {
@@ -105,10 +108,10 @@ export const AccountCard: React.FC<AccountCardProps> = ({
           e.dataTransfer.effectAllowed = 'move';
           e.dataTransfer.setData('text/plain', account.id);
         }
-        onDragStart();
+        onDragStart(account.id);
       }}
-      onDragOver={onDragOver}
-      onDrop={onDrop}
+      onDragOver={(e) => onDragOver(e, account.id, canAcceptDrop)}
+      onDrop={() => onDrop(account.id)}
       onDragEnd={onDragEnd}
     >
       <div className="account-card-header">
@@ -169,4 +172,5 @@ export const AccountCard: React.FC<AccountCardProps> = ({
       )}
     </div>
   );
-};
+});
+AccountCard.displayName = 'AccountCard';

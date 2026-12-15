@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type { AuthMode, ThemeMode, VaultSettings } from '../types/otp';
 import { formatIpcError } from '../utils/format';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { CloseIcon } from './Icons';
 
 interface SettingsModalProps {
@@ -26,6 +27,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onExportBackup,
   onNotify,
 }) => {
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(modalRef);
+
   const [draft, setDraft] = useState<VaultSettings>({ ...settings });
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
@@ -117,7 +121,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="设置与备份">
-      <div className="modal-card">
+      <div ref={modalRef} className="modal-card" tabIndex={-1}>
         <div className="modal-header">
           <h2>设置与备份</h2>
           <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}>

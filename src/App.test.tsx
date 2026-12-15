@@ -585,5 +585,105 @@ describe('LiteAuth App flows', () => {
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('LiteAuth');
     expect(await screen.findByText('GitHub (one)')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '添加账号' })).toBeInTheDocument();
+
+    // Switch back to Base64 view -> previously entered input is preserved (#13)
+    await user.click(screen.getByRole('button', { name: /当前视图：LiteAuth/ }));
+    await user.click(screen.getByRole('menuitemradio', { name: /Base64 解码/ }));
+    expect(screen.getByLabelText('Base64 输入')).toHaveValue('SGVsbG8=');
+    expect(screen.getByTestId('base64-output')).toHaveTextContent('Hello');
+  });
+
+  it('virtualizes large account lists so DOM node count stays bounded', async () => {
+    const manyAccounts: AccountOtpView[] = Array.from({ length: 250 }, (_, idx) => ({
+      id: `acc-${idx}`,
+      issuer: `Service-${idx}`,
+      name: `user-${idx}@example.com`,
+      note: '',
+      otp_type: 'totp',
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      counter: 0,
+      pinned: false,
+      order: idx,
+      last_used_at: 0,
+      created_at: 100 + idx,
+      updated_at: 100 + idx,
+      code: '482910',
+      remaining_ms: 20_000,
+      period_ms: 30_000,
+      is_expiring: false,
+    }));
+
+    const { api } = createMockApi(manyAccounts);
+    render(<App api={api} />);
+
+    await screen.findByText('Service-0 (user-0@example.com)');
+    const renderedCards = screen.getAllByRole('listitem');
+    // Must render far fewer than all 250 cards due to virtualization
+    expect(renderedCards.length).toBeLessThan(40);
+  });
+
+  it('shows VaultRecoveryView when vault is corrupted and supports reset', async () => {
+    const user = userEvent.setup();
+    const { api } = createMockApi();
+    let corrupted = true;
+    const recoveryApi: LiteAuthApi = {
+      ...api,
+      async getVaultStatus() {
+        const base = await api.getVaultStatus();
+        return {
+          ...base,
+          unlocked: !corrupted,
+          corrupted,
+          corruption_message: corrupted ? 'vault.dat 与 .bak 均已损坏' : null,
+        };
+      },
+      async resetCorruptedVault() {
+        corrupted = false;
+        return this.getVaultStatus();
+      },
+    };
+
+    render(<App api={recoveryApi} />);
+    expect(await screen.findByText('本地密钥库数据异常')).toBeInTheDocument();
+    expect(screen.getByText('vault.dat 与 .bak 均已损坏')).toBeInTheDocument();
+
+    const resetBtn = screen.getByRole('button', { name: '归档损坏文件并重置空库' });
+    expect(resetBtn).toBeDisabled();
+    await user.click(screen.getByLabelText(/我已知晓将新建空密钥库/));
+    expect(resetBtn).toBeEnabled();
+    await user.click(resetBtn);
+
+    expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent('LiteAuth');
+  });
+
+  it('shows dismissible recovery banner when vault recovered from .bak', async () => {
+    const user = userEvent.setup();
+    const { api } = createMockApi(keyboardAccounts);
+    const dismissSpy = vi.fn().mockResolvedValue(undefined);
+    const noticeApi: LiteAuthApi = {
+      ...api,
+      async getVaultStatus() {
+        const base = await api.getVaultStatus();
+        return {
+          ...base,
+          recovery_notice: {
+            recovered_at: 1_700_000_000,
+            account_count: 2,
+            message: '检测到主数据文件 vault.dat 损坏或丢失，已自动从备份文件 (.bak) 恢复 2 个账号。',
+          },
+        };
+      },
+      dismissRecoveryNotice: dismissSpy,
+    };
+
+    render(<App api={noticeApi} />);
+    const banner = await screen.findByTestId('recovery-notice-banner');
+    expect(banner).toHaveTextContent('已自动从备份文件 (.bak) 恢复 2 个账号');
+
+    await user.click(screen.getByRole('button', { name: '我知道了' }));
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('recovery-notice-banner')).not.toBeInTheDocument();
   });
 });

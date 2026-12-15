@@ -370,3 +370,135 @@ describe('ScreenSnipOverlay', () => {
     });
   });
 });
+
+describe('Modal accessibility, WebKitGTK submit safety, and partial batch import', () => {
+  it('submits AddAccountModal via direct click without relying on external form attribute and traps Tab focus', async () => {
+    const user = userEvent.setup();
+    const onAddSingle = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Trigger';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const { unmount } = render(
+      <AddAccountModal
+        initialMode="manual"
+        onClose={onClose}
+        onAddSingle={onAddSingle}
+        onAddBatch={vi.fn()}
+        onParseUri={vi.fn()}
+        onDecodeQrImage={vi.fn()}
+        onDecodeClipboardQr={vi.fn()}
+        onImportBackup={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: '添加 2FA 账号' });
+    // Save button must NOT rely on external `form="..."` attribute (broken on WebKitGTK)
+    const saveBtn = screen.getByRole('button', { name: '保存账号' });
+    expect(saveBtn).not.toHaveAttribute('form');
+
+    // Tabbing many times stays trapped inside the modal dialog
+    for (let i = 0; i < 30; i += 1) {
+      await user.tab();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    }
+
+    await user.type(screen.getByLabelText('账号名称 / 别名 *'), 'alice@example.com');
+    await user.type(screen.getByLabelText('Base32 密钥 *'), 'JBSWY3DPEHPK3PXP');
+    await user.click(saveBtn);
+
+    expect(onAddSingle).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(trigger).toHaveFocus();
+    document.body.removeChild(trigger);
+  });
+
+  it('still supports pressing Enter in text inputs to submit AddAccountModal', async () => {
+    const user = userEvent.setup();
+    const onAddSingle = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    render(
+      <AddAccountModal
+        initialMode="manual"
+        onClose={onClose}
+        onAddSingle={onAddSingle}
+        onAddBatch={vi.fn()}
+        onParseUri={vi.fn()}
+        onDecodeQrImage={vi.fn()}
+        onDecodeClipboardQr={vi.fn()}
+        onImportBackup={vi.fn()}
+      />,
+    );
+
+    await user.type(screen.getByLabelText('账号名称 / 别名 *'), 'bob@example.com');
+    await user.type(screen.getByLabelText('Base32 密钥 *'), 'JBSWY3DPEHPK3PXP{Enter}');
+
+    expect(onAddSingle).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows skipped invalid migration entries and supports skip-invalid batch import', async () => {
+    const user = userEvent.setup();
+    const onParseUriDetailed = vi.fn().mockResolvedValue({
+      accounts: [
+        {
+          issuer: 'GitHub',
+          name: 'alice',
+          otp_type: 'totp',
+          algorithm: 'SHA1',
+          digits: 6,
+          period: 30,
+          counter: 0,
+          secret: 'JBSWY3DPEHPK3PXP',
+        },
+      ],
+      skipped_invalid: [
+        {
+          index: 2,
+          issuer: 'BrokenCo',
+          name: 'bad@example.com',
+          reason: 'Migration entry missing secret',
+        },
+      ],
+    });
+    const onAddBatchDetailed = vi.fn().mockResolvedValue({
+      imported: [],
+      duplicate_count: 0,
+      skipped_invalid: [],
+    });
+
+    render(
+      <AddAccountModal
+        initialMode="uri"
+        onClose={vi.fn()}
+        onAddSingle={vi.fn()}
+        onAddBatch={vi.fn()}
+        onAddBatchDetailed={onAddBatchDetailed}
+        onParseUri={vi.fn()}
+        onParseUriDetailed={onParseUriDetailed}
+        onDecodeQrImage={vi.fn()}
+        onDecodeClipboardQr={vi.fn()}
+        onImportBackup={vi.fn()}
+      />,
+    );
+
+    await user.type(
+      screen.getByLabelText(/粘贴 otpauth/),
+      'otpauth-migration://offline?data=TEST',
+    );
+    await user.click(screen.getByRole('button', { name: '解析链接' }));
+
+    expect(await screen.findByTestId('batch-skipped-summary')).toHaveTextContent(
+      '第 2 条（BrokenCo (bad@example.com)）',
+    );
+    await user.click(screen.getByLabelText('遇到无效条目时自动跳过并导入其余账号'));
+    await user.click(screen.getByRole('button', { name: '确认导入 1 个账号' }));
+    expect(onAddBatchDetailed).toHaveBeenCalledWith(expect.any(Array), true);
+  });
+});

@@ -125,6 +125,14 @@ const ERROR_MESSAGES: Record<ErrorCode, string> = {
 export function formatIpcError(err: unknown): string {
   if (err && typeof err === 'object' && 'code' in err) {
     const ipc = err as Partial<IpcError>;
+    // Preserve detailed per-entry batch/migration messages when present (never contains secrets)
+    if (
+      (ipc.code === 'INVALID_INPUT' || ipc.code === 'INVALID_MIGRATION_DATA') &&
+      typeof ipc.message === 'string' &&
+      ipc.message.includes('第 ')
+    ) {
+      return ipc.message.replace(/^Invalid (input|migration payload):\s*/i, '');
+    }
     if (ipc.code && ipc.code in ERROR_MESSAGES) {
       return ERROR_MESSAGES[ipc.code];
     }

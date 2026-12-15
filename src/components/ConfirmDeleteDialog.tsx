@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import type { AccountOtpView } from '../types/otp';
 import { formatAccountTitle } from '../utils/format';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 interface ConfirmDeleteDialogProps {
   account: AccountOtpView;
@@ -13,10 +14,12 @@ export const ConfirmDeleteDialog: React.FC<ConfirmDeleteDialogProps> = ({
   onCancel,
   onConfirm,
 }) => {
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(modalRef);
   const title = formatAccountTitle(account.issuer, account.name);
   return (
     <div className="modal-backdrop" role="alertdialog" aria-modal="true" aria-label="确认删除账号">
-      <div className="modal-card" style={{ maxWidth: 320 }}>
+      <div ref={modalRef} className="modal-card" tabIndex={-1} style={{ maxWidth: 320 }}>
         <div className="modal-header">
           <h2>删除 2FA 账号？</h2>
         </div>

@@ -12,7 +12,7 @@ interface CountdownTimerProps {
  * Google Authenticator-style solid circular pie countdown timer.
  * Smoothly shrinks clockwise and turns warning red when <= 5s remain.
  */
-export const CountdownTimer: React.FC<CountdownTimerProps> = ({
+export const CountdownTimer: React.FC<CountdownTimerProps> = React.memo(({
   progress,
   remainingSeconds,
   isExpiring,
@@ -58,4 +58,5 @@ export const CountdownTimer: React.FC<CountdownTimerProps> = ({
       </svg>
     </span>
   );
-};
+});
+CountdownTimer.displayName = 'CountdownTimer';

@@ -42,13 +42,40 @@ export interface VaultSettings {
   tray_swap_clicks: boolean;
 }
 
+export interface VaultRecoveryNotice {
+  recovered_at: number;
+  account_count: number;
+  message: string;
+}
+
 export interface VaultStatus {
   initialized: boolean;
   unlocked: boolean;
+  corrupted?: boolean;
+  corruption_message?: string | null;
+  recovery_notice?: VaultRecoveryNotice | null;
   auth_mode: AuthMode;
   account_count: number;
   portable_mode: boolean;
   settings: VaultSettings;
+}
+
+export interface SkippedImportItem {
+  index: number;
+  issuer: string;
+  name: string;
+  reason: string;
+}
+
+export interface BatchImportResult {
+  imported: AccountOtpView[];
+  duplicate_count: number;
+  skipped_invalid: SkippedImportItem[];
+}
+
+export interface ParseUriReport {
+  accounts: ParsedAccountPreview[];
+  skipped_invalid: SkippedImportItem[];
 }
 
 export interface AccountOtpView {

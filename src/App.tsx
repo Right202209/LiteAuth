@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AccountOtpView,
   AddAccountInput,
+  BatchImportResult,
   ParsedAccountPreview,
   ScreenCapturePreview,
   ScreenRegion,
@@ -12,12 +13,17 @@ import type {
 import { DEFAULT_SETTINGS } from './types/otp';
 import type { LiteAuthApi } from './services/api';
 import { tauriApi } from './services/api';
-import { filterAccounts, formatIpcError } from './utils/format';
+import { formatIpcError } from './utils/format';
 import { useTheme } from './hooks/useTheme';
 import { useOtpClock } from './hooks/useOtpClock';
 import { useAutoLock } from './hooks/useAutoLock';
+import { useVirtualList } from './hooks/useVirtualList';
 import { TopBar, type AppView } from './components/TopBar';
-import { Base64DecoderView } from './components/Base64DecoderView';
+import {
+  Base64DecoderView,
+  INITIAL_BASE64_SESSION_STATE,
+  type Base64SessionState,
+} from './components/Base64DecoderView';
 import { AccountCard } from './components/AccountCard';
 import { EmptyState } from './components/EmptyState';
 import { FabMenu, type AddMode } from './components/FabMenu';
@@ -25,6 +31,7 @@ import { AddAccountModal } from './components/AddAccountModal';
 import { EditAccountModal } from './components/EditAccountModal';
 import { ConfirmDeleteDialog } from './components/ConfirmDeleteDialog';
 import { LockScreen } from './components/LockScreen';
+import { VaultRecoveryView } from './components/VaultRecoveryView';
 import { SettingsModal } from './components/SettingsModal';
 import { ScreenSnipOverlay } from './components/ScreenSnipOverlay';
 import { SnackBar } from './components/SnackBar';
@@ -39,20 +46,29 @@ interface ContextMenuState {
   y: number;
 }
 
+const ESTIMATED_CARD_HEIGHT = 96;
+
 export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   const [status, setStatus] = useState<VaultStatus>({
     initialized: false,
     unlocked: false,
+    corrupted: false,
+    corruption_message: null,
+    recovery_notice: null,
     auth_mode: 'dpapi',
     account_count: 0,
     portable_mode: false,
     settings: DEFAULT_SETTINGS,
   });
   const [loading, setLoading] = useState(true);
+  const [windowVisible, setWindowVisible] = useState(true);
   const [accounts, setAccounts] = useState<AccountOtpView[]>([]);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLElement>(null);
   const [activeView, setActiveView] = useState<AppView>('authenticator');
+  const [base64Session, setBase64Session] = useState<Base64SessionState>(
+    INITIAL_BASE64_SESSION_STATE,
+  );
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -80,7 +96,9 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   unlockedRef.current = status.unlocked;
 
   const isVaultLockedError = (err: unknown): boolean =>
-    Boolean(err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'VAULT_LOCKED');
+    Boolean(
+      err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'VAULT_LOCKED',
+    );
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -105,6 +123,7 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     refreshSeqRef.current += 1;
     setAccounts([]);
     setActiveView('authenticator');
+    setBase64Session(INITIAL_BASE64_SESSION_STATE);
     setEditModal(null);
     setAddModal(null);
     setDeleteTarget(null);
@@ -202,11 +221,21 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     }
   }, [api, resetUiOnLock, showToast]);
 
-  // Listen to backend tray/auto-lock/cross-window sync events when running inside Tauri (StrictMode-safe)
+  // Listen to backend tray/auto-lock/visibility/cross-window sync events inside Tauri (StrictMode-safe)
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      // Query initial visibility so `--silent` startup starts with the clock paused
+      void import('@tauri-apps/api/window')
+        .then(({ getCurrentWindow }) => getCurrentWindow().isVisible())
+        .then((visible) => {
+          if (active) {
+            setWindowVisible(visible);
+          }
+        })
+        .catch(() => undefined);
+
       void import('@tauri-apps/api/event').then(({ listen }) => {
         const register = <T,>(eventName: string, handler: (payload: T) => void) => {
           void listen<T>(eventName, (ev) => handler(ev.payload)).then((fn) => {
@@ -231,6 +260,17 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
           void syncVaultState();
         });
 
+        register<void>('main-window-hidden', () => {
+          setWindowVisible(false);
+        });
+
+        register<void>('main-window-shown', () => {
+          setWindowVisible(true);
+          if (unlockedRef.current) {
+            void refreshAccounts();
+          }
+        });
+
         register<string>('main-window-action', (action) => {
           if (!unlockedRef.current) {
             return;
@@ -250,13 +290,13 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
       active = false;
       unlisteners.forEach((fn) => fn());
     };
-  }, [syncVaultState, resetUiOnLock]);
+  }, [syncVaultState, resetUiOnLock, refreshAccounts]);
 
   useTheme(status.settings.theme);
 
   const nowMs = useOtpClock(
     accounts,
-    status.unlocked && activeView === 'authenticator',
+    windowVisible && status.unlocked && activeView === 'authenticator',
     refreshAccounts,
   );
 
@@ -275,14 +315,45 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     },
   );
 
-  const visibleAccounts = useMemo(
-    () => filterAccounts(accounts, searchQuery),
-    [accounts, searchQuery],
+  // Precompute lowercase search index once per accounts change so filtering 10,000 accounts stays fast
+  const searchIndex = useMemo(
+    () => accounts.map((acc) => `${acc.issuer} ${acc.name} ${acc.note}`.toLowerCase()),
+    [accounts],
+  );
+  const deferredQuery = useDeferredValue(searchQuery);
+  const effectiveQuery = accounts.length > 200 ? deferredQuery : searchQuery;
+
+  const visibleAccounts = useMemo(() => {
+    const normalized = effectiveQuery.trim().toLowerCase();
+    if (!normalized) {
+      return accounts;
+    }
+    const matched: AccountOtpView[] = [];
+    for (let i = 0; i < accounts.length; i += 1) {
+      if (searchIndex[i].includes(normalized)) {
+        matched.push(accounts[i]);
+      }
+    }
+    return matched;
+  }, [accounts, searchIndex, effectiveQuery]);
+
+  const virtualList = useVirtualList({
+    itemCount: visibleAccounts.length,
+    estimatedItemHeight: ESTIMATED_CARD_HEIGHT,
+    containerRef: listRef,
+    active: activeView === 'authenticator' && status.unlocked && !status.corrupted,
+  });
+
+  const renderedAccounts = useMemo(
+    () => visibleAccounts.slice(virtualList.startIndex, virtualList.endIndex),
+    [visibleAccounts, virtualList.startIndex, virtualList.endIndex],
   );
 
   const activeId = visibleAccounts.some((account) => account.id === selectedId)
     ? selectedId
-    : searchQuery.trim() ? visibleAccounts[0]?.id ?? null : null;
+    : searchQuery.trim()
+      ? visibleAccounts[0]?.id ?? null
+      : null;
 
   const handleCopyAccount = useCallback(
     async (id: string) => {
@@ -392,7 +463,9 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
 
       const searching = document.activeElement === searchInputRef.current;
       if (
-        anyModalOpen || contextMenu || (inInput && !searching) ||
+        anyModalOpen ||
+        contextMenu ||
+        (inInput && !searching) ||
         (e.target instanceof Element && e.target.closest('button, a, [contenteditable]')) ||
         visibleAccounts.length === 0
       ) {
@@ -407,10 +480,21 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
           currentIdx < 0
             ? 0
             : (currentIdx + delta + visibleAccounts.length) % visibleAccounts.length;
-        setSelectedId(visibleAccounts[nextIdx].id);
-        const card = listRef.current?.querySelectorAll<HTMLElement>('[role="listitem"]')[nextIdx];
-        if (!searching) card?.focus({ preventScroll: true });
-        card?.scrollIntoView?.({ block: 'nearest' });
+        const nextAcc = visibleAccounts[nextIdx];
+        setSelectedId(nextAcc.id);
+        virtualList.scrollToIndex(nextIdx);
+        const focusCard = () => {
+          const card = listRef.current?.querySelector<HTMLElement>(
+            `[data-account-id="${CSS.escape ? CSS.escape(nextAcc.id) : nextAcc.id}"]`,
+          );
+          if (!searching) card?.focus({ preventScroll: true });
+          card?.scrollIntoView?.({ block: 'nearest' });
+        };
+        if (virtualList.virtualized) {
+          window.requestAnimationFrame(focusCard);
+        } else {
+          focusCard();
+        }
       } else if (e.key === 'Enter' && activeId) {
         e.preventDefault();
         void handleCopyAccount(activeId);
@@ -437,6 +521,7 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     handleLock,
     handleCopyAccount,
     handleClipboardQrShortcut,
+    virtualList,
   ]);
 
   // Dismiss context menu on outside click
@@ -450,10 +535,55 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
   }, [contextMenu]);
 
   const handleUnlock = async (password: string) => {
-    const st = await api.unlockVault(password);
+    try {
+      const st = await api.unlockVault(password);
+      setStatus(st);
+      const list = await api.listAccounts();
+      setAccounts(list);
+    } catch (err) {
+      if (
+        err &&
+        typeof err === 'object' &&
+        'code' in err &&
+        ((err as { code?: unknown }).code === 'VAULT_CORRUPTED' ||
+          (err as { code?: unknown }).code === 'UNSUPPORTED_SCHEMA_VERSION')
+      ) {
+        await syncVaultState();
+      }
+      throw err;
+    }
+  };
+
+  const handleDismissRecoveryNotice = async () => {
+    setStatus((prev) => ({ ...prev, recovery_notice: null }));
+    if (api.dismissRecoveryNotice) {
+      try {
+        await api.dismissRecoveryNotice();
+      } catch {
+        // Ignore best-effort dismiss error
+      }
+    }
+  };
+
+  const handleRecoverCorruptedFromBackup = async (backupBase64: string, passphrase: string) => {
+    if (!api.recoverVaultFromBackup) {
+      throw new Error('当前环境不支持崩溃备份恢复');
+    }
+    const st = await api.recoverVaultFromBackup(backupBase64, passphrase);
     setStatus(st);
     const list = await api.listAccounts();
     setAccounts(list);
+    showToast(`已从加密备份恢复 ${list.length} 个账号`);
+  };
+
+  const handleResetCorruptedVault = async () => {
+    if (!api.resetCorruptedVault) {
+      throw new Error('当前环境不支持重置密钥库');
+    }
+    const st = await api.resetCorruptedVault();
+    setStatus(st);
+    setAccounts([]);
+    showToast('已归档损坏文件并创建空密钥库');
   };
 
   const handleToggleAlwaysOnTop = async () => {
@@ -480,6 +610,30 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     const created = await api.addAccountsBatch(inputs);
     await refreshAccounts();
     showToast(`已导入 ${created.length} 个账号`);
+  };
+
+  const handleAddBatchDetailed = async (
+    inputs: AddAccountInput[],
+    skipInvalid: boolean,
+  ): Promise<BatchImportResult> => {
+    if (api.addAccountsBatchDetailed) {
+      const report = await api.addAccountsBatchDetailed(inputs, skipInvalid);
+      if (report.imported.length > 0) {
+        await refreshAccounts();
+        if (report.skipped_invalid.length > 0) {
+          showToast(
+            `已导入 ${report.imported.length} 个账号，跳过 ${report.skipped_invalid.length} 条无效条目`,
+          );
+        } else {
+          showToast(`已导入 ${report.imported.length} 个账号`);
+        }
+      }
+      return report;
+    }
+    const created = await api.addAccountsBatch(inputs);
+    await refreshAccounts();
+    showToast(`已导入 ${created.length} 个账号`);
+    return { imported: created, duplicate_count: 0, skipped_invalid: [] };
   };
 
   const handleUpdateAccount = async (input: UpdateAccountInput) => {
@@ -518,51 +672,108 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     }
   };
 
-  const handleIncrementHotp = async (id: string) => {
-    try {
-      await api.incrementHotp(id);
-      await refreshAccounts();
-      showToast('已刷新 HOTP 验证码');
-    } catch (err) {
-      showToast(formatIpcError(err));
-    }
-  };
+  const handleIncrementHotp = useCallback(
+    async (id: string) => {
+      try {
+        await api.incrementHotp(id);
+        await refreshAccounts();
+        showToast('已刷新 HOTP 验证码');
+      } catch (err) {
+        showToast(formatIpcError(err));
+      }
+    },
+    [api, refreshAccounts, showToast],
+  );
 
-  const handleDropReorder = async (targetId: string) => {
-    if (!dragId || dragId === targetId || searchQuery.trim().length > 0) {
+  const handleDropReorder = useCallback(
+    async (targetId: string) => {
+      if (!dragId || dragId === targetId || searchQuery.trim().length > 0) {
+        setDragId(null);
+        setDragOverId(null);
+        return;
+      }
+      const draggedAcc = accounts.find((a) => a.id === dragId);
+      const targetAcc = accounts.find((a) => a.id === targetId);
+      if (!draggedAcc || !targetAcc || draggedAcc.pinned !== targetAcc.pinned) {
+        setDragId(null);
+        setDragOverId(null);
+        return;
+      }
+
+      const ids = accounts.map((a) => a.id);
+      const fromIdx = ids.indexOf(dragId);
+      const toIdx = ids.indexOf(targetId);
+      if (fromIdx < 0 || toIdx < 0) {
+        setDragId(null);
+        setDragOverId(null);
+        return;
+      }
+      const nextIds = [...ids];
+      const [moved] = nextIds.splice(fromIdx, 1);
+      nextIds.splice(toIdx, 0, moved);
+
       setDragId(null);
       setDragOverId(null);
-      return;
-    }
-    const draggedAcc = accounts.find((a) => a.id === dragId);
-    const targetAcc = accounts.find((a) => a.id === targetId);
-    if (!draggedAcc || !targetAcc || draggedAcc.pinned !== targetAcc.pinned) {
-      setDragId(null);
-      setDragOverId(null);
-      return;
-    }
+      try {
+        await api.reorderAccounts(nextIds);
+        await refreshAccounts();
+      } catch (err) {
+        showToast(formatIpcError(err));
+      }
+    },
+    [dragId, searchQuery, accounts, api, refreshAccounts, showToast],
+  );
 
-    const ids = accounts.map((a) => a.id);
-    const fromIdx = ids.indexOf(dragId);
-    const toIdx = ids.indexOf(targetId);
-    if (fromIdx < 0 || toIdx < 0) {
-      setDragId(null);
-      setDragOverId(null);
-      return;
-    }
-    const nextIds = [...ids];
-    const [moved] = nextIds.splice(fromIdx, 1);
-    nextIds.splice(toIdx, 0, moved);
+  const handleCardSelect = useCallback((id: string) => {
+    setSelectedId(id);
+  }, []);
 
+  const handleCardCopy = useCallback(
+    (id: string) => {
+      void handleCopyAccount(id);
+    },
+    [handleCopyAccount],
+  );
+
+  const handleCardIncrementHotp = useCallback(
+    (id: string) => {
+      void handleIncrementHotp(id);
+    },
+    [handleIncrementHotp],
+  );
+
+  const handleCardOpenContextMenu = useCallback(
+    (account: AccountOtpView, x: number, y: number) => {
+      setContextMenu({ account, x, y });
+    },
+    [],
+  );
+
+  const handleCardDragStart = useCallback((id: string) => {
+    setDragId(id);
+  }, []);
+
+  const handleCardDragOver = useCallback(
+    (e: React.DragEvent, id: string, canAccept: boolean) => {
+      if (canAccept) {
+        e.preventDefault();
+        setDragOverId(id);
+      }
+    },
+    [],
+  );
+
+  const handleCardDrop = useCallback(
+    (id: string) => {
+      void handleDropReorder(id);
+    },
+    [handleDropReorder],
+  );
+
+  const handleCardDragEnd = useCallback(() => {
     setDragId(null);
     setDragOverId(null);
-    try {
-      await api.reorderAccounts(nextIds);
-      await refreshAccounts();
-    } catch (err) {
-      showToast(formatIpcError(err));
-    }
-  };
+  }, []);
 
   const handleStartScreenSnip = async () => {
     try {
@@ -609,12 +820,30 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
     return count;
   };
 
+  const draggedAcc = useMemo(
+    () => (dragId ? accounts.find((a) => a.id === dragId) : undefined),
+    [dragId, accounts],
+  );
+
   if (loading) {
     return (
       <div className="app-shell">
         <div className="empty-state">
           <p>正在加载 LiteAuth…</p>
         </div>
+      </div>
+    );
+  }
+
+  if (status.corrupted) {
+    return (
+      <div className="app-shell">
+        <VaultRecoveryView
+          message={status.corruption_message}
+          onRecoverFromBackup={handleRecoverCorruptedFromBackup}
+          onResetEmptyVault={handleResetCorruptedVault}
+        />
+        <SnackBar message={toast} />
       </div>
     );
   }
@@ -627,6 +856,8 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
       </div>
     );
   }
+
+  const canDrag = searchQuery.trim().length === 0;
 
   return (
     <div className="app-shell">
@@ -649,8 +880,27 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
         onLock={() => void handleLock()}
       />
 
+      {status.recovery_notice && (
+        <div className="recovery-notice-banner" role="alert" data-testid="recovery-notice-banner">
+          <span>{status.recovery_notice.message}</span>
+          <button
+            type="button"
+            className="base64-chip-btn"
+            onClick={() => void handleDismissRecoveryNotice()}
+          >
+            我知道了
+          </button>
+        </div>
+      )}
+
       {activeView === 'base64' ? (
-        <Base64DecoderView onNotify={showToast} />
+        <Base64DecoderView
+          onNotify={showToast}
+          sessionState={base64Session}
+          onSessionStateChange={setBase64Session}
+          onCopyText={api.copyPlainText}
+          onReadClipboardText={api.readClipboardText}
+        />
       ) : (
         <>
           <main ref={listRef} className="account-list" role="list" aria-label="2FA 账号列表">
@@ -660,42 +910,48 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
                 onAddClick={() => setAddModal({ mode: 'manual' })}
               />
             ) : (
-              visibleAccounts.map((acc) => {
-                const draggedAcc = dragId ? accounts.find((a) => a.id === dragId) : undefined;
-                const canAcceptDrop =
-                  searchQuery.trim().length === 0 &&
-                  Boolean(draggedAcc) &&
-                  draggedAcc?.id !== acc.id &&
-                  draggedAcc?.pinned === acc.pinned;
-                return (
-                  <AccountCard
-                    key={acc.id}
-                    account={acc}
-                    nowMs={nowMs}
-                    selected={activeId === acc.id}
-                    privacyMask={status.settings.privacy_mask}
-                    draggableEnabled={searchQuery.trim().length === 0}
-                    isDragging={dragId === acc.id}
-                    isDragOver={dragOverId === acc.id && canAcceptDrop}
-                    onSelect={() => setSelectedId(acc.id)}
-                    onCopy={() => void handleCopyAccount(acc.id)}
-                    onIncrementHotp={() => void handleIncrementHotp(acc.id)}
-                    onOpenContextMenu={(x, y) => setContextMenu({ account: acc, x, y })}
-                    onDragStart={() => setDragId(acc.id)}
-                    onDragOver={(e) => {
-                      if (canAcceptDrop) {
-                        e.preventDefault();
-                        setDragOverId(acc.id);
-                      }
-                    }}
-                    onDrop={() => void handleDropReorder(acc.id)}
-                    onDragEnd={() => {
-                      setDragId(null);
-                      setDragOverId(null);
-                    }}
+              <>
+                {virtualList.topSpacerHeight > 0 && (
+                  <div
+                    aria-hidden="true"
+                    style={{ height: virtualList.topSpacerHeight, flexShrink: 0 }}
                   />
-                );
-              })
+                )}
+                {renderedAccounts.map((acc) => {
+                  const canAcceptDrop =
+                    canDrag &&
+                    Boolean(draggedAcc) &&
+                    draggedAcc?.id !== acc.id &&
+                    draggedAcc?.pinned === acc.pinned;
+                  return (
+                    <AccountCard
+                      key={acc.id}
+                      account={acc}
+                      nowMs={nowMs}
+                      selected={activeId === acc.id}
+                      privacyMask={status.settings.privacy_mask}
+                      draggableEnabled={canDrag}
+                      isDragging={dragId === acc.id}
+                      isDragOver={dragOverId === acc.id && canAcceptDrop}
+                      canAcceptDrop={canAcceptDrop}
+                      onSelect={handleCardSelect}
+                      onCopy={handleCardCopy}
+                      onIncrementHotp={handleCardIncrementHotp}
+                      onOpenContextMenu={handleCardOpenContextMenu}
+                      onDragStart={handleCardDragStart}
+                      onDragOver={handleCardDragOver}
+                      onDrop={handleCardDrop}
+                      onDragEnd={handleCardDragEnd}
+                    />
+                  );
+                })}
+                {virtualList.bottomSpacerHeight > 0 && (
+                  <div
+                    aria-hidden="true"
+                    style={{ height: virtualList.bottomSpacerHeight, flexShrink: 0 }}
+                  />
+                )}
+              </>
             )}
           </main>
 
@@ -774,7 +1030,9 @@ export const App: React.FC<AppProps> = ({ api = tauriApi }) => {
           onClose={() => setAddModal(null)}
           onAddSingle={handleAddSingle}
           onAddBatch={handleAddBatch}
+          onAddBatchDetailed={handleAddBatchDetailed}
           onParseUri={(uri) => api.parseUri(uri)}
+          onParseUriDetailed={api.parseUriDetailed ? (uri) => api.parseUriDetailed!(uri) : undefined}
           onDecodeQrImage={(b64) => api.decodeQrImageBase64(b64)}
           onDecodeClipboardQr={() => api.decodeQrFromClipboard()}
           onImportBackup={handleImportBackup}

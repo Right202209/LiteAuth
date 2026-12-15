@@ -1,16 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { AccountOtpView, VaultStatus } from '../types/otp';
 import { DEFAULT_SETTINGS } from '../types/otp';
 import type { LiteAuthApi } from '../services/api';
 import { tauriApi } from '../services/api';
 import {
-  filterAccounts,
   formatIpcError,
   formatOtpCode,
   sortAccountsForPopup,
 } from '../utils/format';
 import { useTheme } from '../hooks/useTheme';
 import { useOtpClock, computeCountdown } from '../hooks/useOtpClock';
+import { useVirtualList } from '../hooks/useVirtualList';
 import { CountdownTimer } from './CountdownTimer';
 import { LockIcon, PlusIcon, RefreshIcon, SearchIcon } from './Icons';
 
@@ -20,6 +20,11 @@ interface QuickPopupProps {
 
 const HOTP_COOLDOWN_MS = 1_000;
 const COPY_AUTO_HIDE_MS = 320;
+const ESTIMATED_QUICK_ROW_HEIGHT = 40;
+
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
 
 function isVaultLockedError(err: unknown): boolean {
   return Boolean(
@@ -31,11 +36,19 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
   const [status, setStatus] = useState<VaultStatus>({
     initialized: false,
     unlocked: false,
+    corrupted: false,
+    corruption_message: null,
+    recovery_notice: null,
     auth_mode: 'dpapi',
     account_count: 0,
     portable_mode: false,
     settings: DEFAULT_SETTINGS,
   });
+  // Inside Tauri the quick-popup window starts hidden — pause rendering and clock until explicitly opened.
+  const [popupVisible, setPopupVisible] = useState<boolean>(() => !isTauriRuntime());
+  const popupVisibleRef = useRef(popupVisible);
+  popupVisibleRef.current = popupVisible;
+
   const [accounts, setAccounts] = useState<AccountOtpView[]>([]);
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -92,12 +105,12 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
         return;
       }
       setStatus(st);
-      if (st.unlocked) {
+      if (st.unlocked && popupVisibleRef.current) {
         const list = await api.listQuickAccounts();
         if (seq === refreshSeqRef.current) {
           setAccounts(list);
         }
-      } else {
+      } else if (!st.unlocked) {
         setAccounts([]);
       }
     } catch (err) {
@@ -108,6 +121,9 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
   }, [api, transitionToLocked]);
 
   const refreshAccounts = useCallback(async () => {
+    if (!popupVisibleRef.current) {
+      return;
+    }
     const seq = ++refreshSeqRef.current;
     try {
       const list = await api.listQuickAccounts();
@@ -125,12 +141,12 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
     void loadState();
   }, [loadState]);
 
-  // Listen to backend Tauri events for tray popup opening and cross-window sync
+  // Listen to backend Tauri events for tray popup opening/hiding and cross-window sync
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
 
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    if (isTauriRuntime()) {
       void import('@tauri-apps/api/event').then(({ listen }) => {
         const register = (eventName: string, handler: () => void) => {
           void listen(eventName, handler).then((fn) => {
@@ -144,6 +160,8 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
 
         register('quick-popup-opened', () => {
           clearPendingHide();
+          popupVisibleRef.current = true;
+          setPopupVisible(true);
           setCopiedId(null);
           setQuery('');
           setSelectedIndex(0);
@@ -157,8 +175,17 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
           });
         });
 
+        register('quick-popup-hidden', () => {
+          clearPendingHide();
+          popupVisibleRef.current = false;
+          setPopupVisible(false);
+          setUnlockPassword('');
+          // Release large account arrays while hidden so the hidden WebView stays near idle memory
+          setAccounts([]);
+        });
+
         register('vault-updated', () => {
-          if (hideTimerRef.current === null) {
+          if (popupVisibleRef.current && hideTimerRef.current === null) {
             void loadState();
           }
         });
@@ -166,7 +193,9 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
         register('vault-unlocked', () => {
           setUnlockPassword('');
           setUnlockError(null);
-          void loadState();
+          if (popupVisibleRef.current) {
+            void loadState();
+          }
         });
 
         register('vault-locked', () => {
@@ -181,12 +210,48 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
     };
   }, [clearPendingHide, loadState, transitionToLocked]);
 
-  const nowMs = useOtpClock(accounts, status.unlocked, refreshAccounts);
+  const nowMs = useOtpClock(accounts, popupVisible && status.unlocked, refreshAccounts);
+
+  const sortedAccounts = useMemo(
+    () => sortAccountsForPopup(accounts, status.settings.popup_sort_recent),
+    [accounts, status.settings.popup_sort_recent],
+  );
+  const searchIndex = useMemo(
+    () => sortedAccounts.map((acc) => `${acc.issuer} ${acc.name} ${acc.note}`.toLowerCase()),
+    [sortedAccounts],
+  );
+  const deferredQuery = useDeferredValue(query);
+  const effectiveQuery = sortedAccounts.length > 200 ? deferredQuery : query;
 
   const visibleAccounts = useMemo(() => {
-    const sorted = sortAccountsForPopup(accounts, status.settings.popup_sort_recent);
-    return filterAccounts(sorted, query);
-  }, [accounts, query, status.settings.popup_sort_recent]);
+    const normalized = effectiveQuery.trim().toLowerCase();
+    if (!normalized) {
+      return sortedAccounts;
+    }
+    const matched: AccountOtpView[] = [];
+    for (let i = 0; i < sortedAccounts.length; i += 1) {
+      if (searchIndex[i].includes(normalized)) {
+        matched.push(sortedAccounts[i]);
+      }
+    }
+    return matched;
+  }, [sortedAccounts, searchIndex, effectiveQuery]);
+
+  const virtualList = useVirtualList({
+    itemCount: popupVisible ? visibleAccounts.length : 0,
+    estimatedItemHeight: ESTIMATED_QUICK_ROW_HEIGHT,
+    containerRef: listRef,
+    active: popupVisible && status.unlocked && !status.corrupted,
+    fallbackViewportHeight: 320,
+  });
+
+  const renderedAccounts = useMemo(
+    () =>
+      popupVisible
+        ? visibleAccounts.slice(virtualList.startIndex, virtualList.endIndex)
+        : [],
+    [popupVisible, visibleAccounts, virtualList.startIndex, virtualList.endIndex],
+  );
 
   useEffect(() => {
     setSelectedIndex((prev) => {
@@ -296,7 +361,11 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
       const delta = e.key === 'ArrowDown' ? 1 : -1;
       const next = (selectedIndex + delta + visibleAccounts.length) % visibleAccounts.length;
       setSelectedIndex(next);
-      const row = listRef.current?.querySelectorAll<HTMLElement>('[role="option"]')[next];
+      virtualList.scrollToIndex(next);
+      const nextAcc = visibleAccounts[next];
+      const row = listRef.current?.querySelector<HTMLElement>(
+        `[data-testid="quick-row-${CSS.escape ? CSS.escape(nextAcc.id) : nextAcc.id}"]`,
+      );
       row?.scrollIntoView?.({ block: 'nearest' });
     } else if (e.key === 'Enter') {
       // Never hijack Enter when the user explicitly focused an action button (footer / HOTP / lock)
@@ -314,7 +383,18 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
 
   return (
     <div className="quick-popup-shell" onKeyDown={handleKeyDown}>
-      {!status.unlocked ? (
+      {status.corrupted ? (
+        <div className="quick-popup-empty">
+          <p>本地密钥库数据损坏，请打开主窗口执行恢复。</p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void api.openMainWindow(null)}
+          >
+            打开恢复界面
+          </button>
+        </div>
+      ) : !status.unlocked ? (
         <form className="quick-popup-lock" onSubmit={handleUnlockSubmit}>
           <div className="quick-popup-lock-head">
             <LockIcon size={18} />
@@ -389,76 +469,91 @@ export const QuickPopup: React.FC<QuickPopupProps> = ({ api = tauriApi }) => {
                 <p>没有找到与“{query.trim()}”匹配的账号</p>
               </div>
             ) : (
-              visibleAccounts.map((acc, idx) => {
-                const countdown = computeCountdown(acc, nowMs);
-                const remainingSeconds = Math.max(1, Math.ceil(countdown.remainingMs / 1_000));
-                const isSelected = idx === selectedIndex;
-                const isCopied = copiedId === acc.id;
-                const displayCode = formatOtpCode(acc.code, status.settings.privacy_mask);
-                const primaryLabel = acc.issuer.trim() || acc.name.trim() || '未命名账号';
-                const secondaryLabel =
-                  acc.issuer.trim() && acc.name.trim() ? acc.name.trim() : '';
-
-                return (
+              <>
+                {virtualList.topSpacerHeight > 0 && (
                   <div
-                    key={acc.id}
-                    role="option"
-                    aria-selected={isSelected}
-                    data-testid={`quick-row-${acc.id}`}
-                    className={`quick-row${isSelected ? ' selected' : ''}${isCopied ? ' copied' : ''}`}
-                    onMouseMove={() => setSelectedIndex(idx)}
-                    onClick={() => void handleCopyRow(acc.id)}
-                  >
-                    <div className="quick-row-meta">
-                      <span className="quick-row-issuer" title={primaryLabel}>
-                        {primaryLabel}
-                      </span>
-                      {secondaryLabel && (
-                        <span className="quick-row-account" title={secondaryLabel}>
-                          · {secondaryLabel}
-                        </span>
-                      )}
-                    </div>
+                    aria-hidden="true"
+                    style={{ height: virtualList.topSpacerHeight, flexShrink: 0 }}
+                  />
+                )}
+                {renderedAccounts.map((acc, sliceIdx) => {
+                  const idx = virtualList.startIndex + sliceIdx;
+                  const countdown = computeCountdown(acc, nowMs);
+                  const remainingSeconds = Math.max(1, Math.ceil(countdown.remainingMs / 1_000));
+                  const isSelected = idx === selectedIndex;
+                  const isCopied = copiedId === acc.id;
+                  const displayCode = formatOtpCode(acc.code, status.settings.privacy_mask);
+                  const primaryLabel = acc.issuer.trim() || acc.name.trim() || '未命名账号';
+                  const secondaryLabel =
+                    acc.issuer.trim() && acc.name.trim() ? acc.name.trim() : '';
 
-                    <div className="quick-row-right">
-                      {isCopied ? (
-                        <span className="quick-row-copied-badge" role="status">
-                          已复制
+                  return (
+                    <div
+                      key={acc.id}
+                      role="option"
+                      aria-selected={isSelected}
+                      data-testid={`quick-row-${acc.id}`}
+                      className={`quick-row${isSelected ? ' selected' : ''}${isCopied ? ' copied' : ''}`}
+                      onMouseMove={() => setSelectedIndex(idx)}
+                      onClick={() => void handleCopyRow(acc.id)}
+                    >
+                      <div className="quick-row-meta">
+                        <span className="quick-row-issuer" title={primaryLabel}>
+                          {primaryLabel}
                         </span>
-                      ) : (
-                        <span
-                          className={`quick-row-code${countdown.isExpiring ? ' expiring' : ''}${
-                            status.settings.privacy_mask ? ' masked' : ''
-                          }`}
-                          data-testid={`quick-code-${acc.id}`}
-                        >
-                          {displayCode}
-                        </span>
-                      )}
+                        {secondaryLabel && (
+                          <span className="quick-row-account" title={secondaryLabel}>
+                            · {secondaryLabel}
+                          </span>
+                        )}
+                      </div>
 
-                      {acc.otp_type === 'totp' ? (
-                        <CountdownTimer
-                          progress={countdown.progress}
-                          remainingSeconds={remainingSeconds}
-                          isExpiring={countdown.isExpiring}
-                          size={18}
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          className="quick-hotp-btn"
-                          aria-label={`刷新 ${primaryLabel} 验证码`}
-                          title="刷新 HOTP（不收起浮窗）"
-                          disabled={Boolean(hotpCoolingIds[acc.id])}
-                          onClick={(e) => void handleHotpRefresh(e, acc.id)}
-                        >
-                          <RefreshIcon size={14} />
-                        </button>
-                      )}
+                      <div className="quick-row-right">
+                        {isCopied ? (
+                          <span className="quick-row-copied-badge" role="status">
+                            已复制
+                          </span>
+                        ) : (
+                          <span
+                            className={`quick-row-code${countdown.isExpiring ? ' expiring' : ''}${
+                              status.settings.privacy_mask ? ' masked' : ''
+                            }`}
+                            data-testid={`quick-code-${acc.id}`}
+                          >
+                            {displayCode}
+                          </span>
+                        )}
+
+                        {acc.otp_type === 'totp' ? (
+                          <CountdownTimer
+                            progress={countdown.progress}
+                            remainingSeconds={remainingSeconds}
+                            isExpiring={countdown.isExpiring}
+                            size={18}
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            className="quick-hotp-btn"
+                            aria-label={`刷新 ${primaryLabel} 验证码`}
+                            title="刷新 HOTP（不收起浮窗）"
+                            disabled={Boolean(hotpCoolingIds[acc.id])}
+                            onClick={(e) => void handleHotpRefresh(e, acc.id)}
+                          >
+                            <RefreshIcon size={14} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })
+                  );
+                })}
+                {virtualList.bottomSpacerHeight > 0 && (
+                  <div
+                    aria-hidden="true"
+                    style={{ height: virtualList.bottomSpacerHeight, flexShrink: 0 }}
+                  />
+                )}
+              </>
             )}
           </main>
         </>

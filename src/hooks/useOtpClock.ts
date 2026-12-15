@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AccountOtpView } from '../types/otp';
 import { WARNING_THRESHOLD_MS } from '../utils/format';
 
@@ -28,8 +28,9 @@ export function computeCountdown(account: AccountOtpView, nowMs: number): LiveCo
 }
 
 /**
- * Drives smooth TOTP countdown animations (100ms while visible; stops interval completely
- * when hidden to tray for ~0% idle CPU) and triggers `onBoundaryCrossed` across TOTP steps.
+ * Drives TOTP countdown updates on whole-second boundaries (1 Hz while visible;
+ * stops completely when disabled, hidden, or when no TOTP accounts exist) and
+ * triggers `onBoundaryCrossed` across TOTP step transitions.
  */
 export function useOtpClock(
   accounts: AccountOtpView[],
@@ -40,19 +41,51 @@ export function useOtpClock(
   const onBoundaryRef = useRef(onBoundaryCrossed);
   onBoundaryRef.current = onBoundaryCrossed;
 
-  const periodsRef = useRef<number[]>([]);
-  periodsRef.current = Array.from(
-    new Set(accounts.filter((a) => a.otp_type === 'totp' && a.period > 0).map((a) => a.period)),
-  );
+  const uniquePeriods = useMemo(() => {
+    const set = new Set<number>();
+    for (let i = 0; i < accounts.length; i += 1) {
+      const a = accounts[i];
+      if (a.otp_type === 'totp' && a.period > 0) {
+        set.add(a.period);
+      }
+    }
+    return Array.from(set);
+  }, [accounts]);
+
+  const periodsRef = useRef<number[]>(uniquePeriods);
+  periodsRef.current = uniquePeriods;
+  const hasTotp = uniquePeriods.length > 0;
 
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled || !hasTotp) {
       return;
     }
 
     let lastNow = Date.now();
-    let intervalId: number | null = null;
+    let nextTickTimer: number | null = null;
     let followupTimer: number | null = null;
+
+    const clearTick = () => {
+      if (nextTickTimer !== null) {
+        window.clearTimeout(nextTickTimer);
+        nextTickTimer = null;
+      }
+    };
+
+    const scheduleNextTick = () => {
+      clearTick();
+      if (document.hidden) {
+        return;
+      }
+      const current = Date.now();
+      // Align ticks to whole-second boundaries (+10ms buffer) for crisp 1 Hz countdown updates
+      const delayMs = 1_000 - (current % 1_000) + 10;
+      nextTickTimer = window.setTimeout(() => {
+        nextTickTimer = null;
+        tick();
+        scheduleNextTick();
+      }, delayMs);
+    };
 
     const tick = () => {
       const current = Date.now();
@@ -64,7 +97,7 @@ export function useOtpClock(
       setNowMs(current);
       if (crossed) {
         onBoundaryRef.current();
-        // Safety follow-up 150ms past boundary in case WebView2's Date.now() ticked slightly ahead of Rust
+        // Safety follow-up 150ms past boundary in case WebView clock ticked slightly ahead of Rust
         if (followupTimer !== null) {
           window.clearTimeout(followupTimer);
         }
@@ -75,44 +108,32 @@ export function useOtpClock(
       }
     };
 
-    const startInterval = () => {
-      if (intervalId === null) {
-        intervalId = window.setInterval(tick, 100);
-      }
-    };
-
-    const stopInterval = () => {
-      if (intervalId !== null) {
-        window.clearInterval(intervalId);
-        intervalId = null;
-      }
-    };
-
+    setNowMs(lastNow);
     if (!document.hidden) {
-      startInterval();
+      scheduleNextTick();
     }
 
     const onVisibility = () => {
       if (document.hidden) {
-        stopInterval();
+        clearTick();
       } else {
         const current = Date.now();
         lastNow = current;
         setNowMs(current);
         onBoundaryRef.current();
-        startInterval();
+        scheduleNextTick();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
-      stopInterval();
+      clearTick();
       if (followupTimer !== null) {
         window.clearTimeout(followupTimer);
       }
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled]);
+  }, [enabled, hasTotp]);
 
   return nowMs;
 }
