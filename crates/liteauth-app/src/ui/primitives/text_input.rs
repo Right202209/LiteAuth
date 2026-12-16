@@ -22,7 +22,7 @@ pub enum TextInputEvent {
     Submit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TextInputOptions {
     pub placeholder: SharedString,
     pub masked: bool,
@@ -30,19 +30,6 @@ pub struct TextInputOptions {
     pub multiline: bool,
     pub monospace: bool,
     pub max_chars: Option<usize>,
-}
-
-impl Default for TextInputOptions {
-    fn default() -> Self {
-        Self {
-            placeholder: SharedString::default(),
-            masked: false,
-            sensitive: false,
-            multiline: false,
-            monospace: false,
-            max_chars: None,
-        }
-    }
 }
 
 /// Pure-GPUI MD3 text input with full `EntityInputHandler` IME support, CJK grapheme navigation,

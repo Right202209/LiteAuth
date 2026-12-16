@@ -17,15 +17,18 @@ pub struct TopBarProps {
     pub palette: ThemePalette,
 }
 
+pub type TopBarClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub type ViewSelectHandler = Box<dyn Fn(AppView, &ClickEvent, &mut Window, &mut App)>;
+
 pub struct TopBarCallbacks {
-    pub on_toggle_view_menu: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_select_view: Box<dyn Fn(AppView, &ClickEvent, &mut Window, &mut App)>,
-    pub on_toggle_search: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_clear_search: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_toggle_always_on_top: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_toggle_overflow: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_open_settings: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_lock: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    pub on_toggle_view_menu: TopBarClickHandler,
+    pub on_select_view: ViewSelectHandler,
+    pub on_toggle_search: TopBarClickHandler,
+    pub on_clear_search: TopBarClickHandler,
+    pub on_toggle_always_on_top: TopBarClickHandler,
+    pub on_toggle_overflow: TopBarClickHandler,
+    pub on_open_settings: TopBarClickHandler,
+    pub on_lock: TopBarClickHandler,
 }
 
 /// Top navigation bar: title view switcher dropdown, expandable search pill, Always-on-Top pin,

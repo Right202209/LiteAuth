@@ -50,13 +50,18 @@ impl Render for DragAccountPreview {
     }
 }
 
+pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+pub type HoverHandler = Box<dyn Fn(bool, &mut Window, &mut App)>;
+pub type DropHandler = Box<dyn Fn(&DragAccount, &mut Window, &mut App)>;
+
 pub struct AccountCardCallbacks {
-    pub on_copy: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_refresh_hotp: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_open_menu: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    pub on_context_menu: Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>,
-    pub on_hover_change: Box<dyn Fn(bool, &mut Window, &mut App)>,
-    pub on_drop_reorder: Box<dyn Fn(&DragAccount, &mut Window, &mut App)>,
+    pub on_copy: ClickHandler,
+    pub on_refresh_hotp: ClickHandler,
+    pub on_open_menu: ClickHandler,
+    pub on_context_menu: MouseDownHandler,
+    pub on_hover_change: HoverHandler,
+    pub on_drop_reorder: DropHandler,
 }
 
 /// Google Authenticator parity single-column 2FA card with fixed uniform height for O(1) virtualization.

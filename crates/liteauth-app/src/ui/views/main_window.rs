@@ -19,9 +19,15 @@ use crate::ui::primitives::button::{md_button, ButtonVariant};
 use crate::ui::primitives::text_input::{TextInput, TextInputEvent, TextInputOptions};
 use crate::ui::primitives::toast::md_snackbar;
 use crate::ui::views::account_card::{render_account_card, AccountCardCallbacks, DragAccount};
+use crate::ui::views::add_account_modal::{AddAccountModal, AddModalClosed};
+use crate::ui::views::base64_view::Base64DecoderView;
+use crate::ui::views::confirm_delete_dialog::render_confirm_delete_dialog;
+use crate::ui::views::edit_account_modal::{EditAccountModal, EditModalClosed};
 use crate::ui::views::empty_state::empty_state_view;
 use crate::ui::views::fab_menu::{fab_menu_overlay, AddMode, FabAction};
 use crate::ui::views::lock_screen::LockScreen;
+use crate::ui::views::screen_snip_overlay::{ScreenSnipEvent, ScreenSnipOverlay};
+use crate::ui::views::settings_modal::{SettingsModal, SettingsModalClosed};
 use crate::ui::views::top_bar::{render_top_bar, TopBarCallbacks, TopBarProps};
 use crate::ui::views::vault_recovery_view::VaultRecoveryView;
 
@@ -31,24 +37,26 @@ struct ContextMenuState {
     position: Point<Pixels>,
 }
 
-/// Active modal overlay hosted by `MainWindow` (completed in Phase 4).
-#[derive(Clone)]
-pub enum ActiveModal {
+enum ModalInstance {
     Add {
-        mode: AddMode,
-        previews: Vec<ParsedAccountPreview>,
+        entity: Entity<AddAccountModal>,
+        _sub: Subscription,
     },
     Edit {
-        account: AccountOtpView,
-        reveal_open: bool,
+        entity: Entity<EditAccountModal>,
+        _sub: Subscription,
     },
     Delete(AccountOtpView),
-    Settings,
+    Settings {
+        entity: Entity<SettingsModal>,
+        _sub: Subscription,
+    },
 }
 
 /// Primary 380×640 portrait LiteAuth window.
-/// Hosts Google Authenticator 2FA list (`uniform_list`), TopBar view switcher, FAB menu,
-/// LockScreen, VaultRecoveryView, modals, Base64 view, and SnackBar toasts.
+/// Hosts Google Authenticator 2FA list (`uniform_list`), TopBar view switcher, offline Base64 view,
+/// FAB speed dial, LockScreen, VaultRecoveryView, Add/Edit/Delete/Settings modals, ScreenSnipOverlay,
+/// and SnackBar toasts.
 pub struct MainWindow {
     controller: Entity<AppController>,
     focus_handle: FocusHandle,
@@ -61,10 +69,12 @@ pub struct MainWindow {
     selected_id: Option<String>,
     hovered_card_id: Option<String>,
     context_menu: Option<ContextMenuState>,
-    active_modal: Option<ActiveModal>,
+    modal: Option<ModalInstance>,
+    snip_overlay: Option<(Entity<ScreenSnipOverlay>, Subscription)>,
     scroll_handle: UniformListScrollHandle,
     lock_screen: Entity<LockScreen>,
     recovery_view: Entity<VaultRecoveryView>,
+    base64_view: Entity<Base64DecoderView>,
     toast_message: Option<String>,
     toast_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -99,6 +109,8 @@ impl MainWindow {
         let lock_screen = cx.new(|cx| LockScreen::new(controller.clone(), palette, window, cx));
         let recovery_view =
             cx.new(|cx| VaultRecoveryView::new(controller.clone(), palette, window, cx));
+        let base64_view =
+            cx.new(|cx| Base64DecoderView::new(controller.clone(), palette, window, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
@@ -152,10 +164,12 @@ impl MainWindow {
             selected_id: None,
             hovered_card_id: None,
             context_menu: None,
-            active_modal: None,
+            modal: None,
+            snip_overlay: None,
             scroll_handle: UniformListScrollHandle::new(),
             lock_screen,
             recovery_view,
+            base64_view,
             toast_message: None,
             toast_task: None,
             _subs: subs,
@@ -166,12 +180,16 @@ impl MainWindow {
         self.active_view
     }
 
-    pub fn active_modal(&self) -> Option<&ActiveModal> {
-        self.active_modal.as_ref()
+    pub fn has_modal(&self) -> bool {
+        self.modal.is_some()
     }
 
     pub fn toast_message(&self) -> Option<&str> {
         self.toast_message.as_deref()
+    }
+
+    pub fn base64_view(&self) -> Entity<Base64DecoderView> {
+        self.base64_view.clone()
     }
 
     pub fn show_toast(&mut self, message: String, cx: &mut Context<Self>) {
@@ -205,6 +223,141 @@ impl MainWindow {
             .collect()
     }
 
+    fn current_palette(&self, window: &Window, cx: &App) -> ThemePalette {
+        ThemePalette::resolve(
+            self.controller.read(cx).settings().theme,
+            window.appearance(),
+        )
+    }
+
+    fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(modal) = self.modal.take() {
+            match modal {
+                ModalInstance::Add { entity, .. } => {
+                    entity.update(cx, |m, cx| m.clear_sensitive(cx))
+                }
+                ModalInstance::Edit { entity, .. } => entity.update(cx, |m, cx| m.hide_secret(cx)),
+                ModalInstance::Settings { entity, .. } => {
+                    entity.update(cx, |m, cx| m.clear_sensitive(cx))
+                }
+                ModalInstance::Delete(_) => {}
+            }
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_add_modal(
+        &mut self,
+        mode: AddMode,
+        previews: Vec<ParsedAccountPreview>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let palette = self.current_palette(window, cx);
+        let modal =
+            cx.new(|cx| AddAccountModal::new(self.controller.clone(), mode, previews, palette, cx));
+        let sub = cx.subscribe_in(&modal, window, |this, _, _: &AddModalClosed, window, cx| {
+            this.close_modal(window, cx);
+        });
+        self.modal = Some(ModalInstance::Add {
+            entity: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn open_edit_modal(
+        &mut self,
+        account: AccountOtpView,
+        reveal_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let palette = self.current_palette(window, cx);
+        let modal = cx.new(|cx| {
+            EditAccountModal::new(self.controller.clone(), account, reveal_open, palette, cx)
+        });
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, _: &EditModalClosed, window, cx| {
+                this.close_modal(window, cx);
+            },
+        );
+        self.modal = Some(ModalInstance::Edit {
+            entity: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let palette = self.current_palette(window, cx);
+        let modal = cx.new(|cx| SettingsModal::new(self.controller.clone(), palette, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, _: &SettingsModalClosed, window, cx| {
+                this.close_modal(window, cx);
+            },
+        );
+        self.modal = Some(ModalInstance::Settings {
+            entity: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn start_screen_snip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let core_state = self.controller.read(cx).core_state();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let captured = cx
+                .background_executor()
+                .spawn(async move { core_state.begin_screen_snip_png() })
+                .await;
+
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |win, cx| match captured {
+                    Ok((w, h, png)) => {
+                        let overlay =
+                            cx.new(|_| ScreenSnipOverlay::new(win.controller.clone(), w, h, &png));
+                        let sub = cx.subscribe_in(
+                            &overlay,
+                            window,
+                            |this, _, ev: &ScreenSnipEvent, window, cx| match ev {
+                                ScreenSnipEvent::Decoded(previews) => {
+                                    this.snip_overlay = None;
+                                    let mode = if previews.len() > 1 {
+                                        AddMode::Batch
+                                    } else {
+                                        AddMode::Manual
+                                    };
+                                    this.open_add_modal(mode, previews.clone(), window, cx);
+                                }
+                                ScreenSnipEvent::Cancelled => {
+                                    this.snip_overlay = None;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                }
+                            },
+                        );
+                        win.snip_overlay = Some((overlay, sub));
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        win.show_toast(
+                            "当前平台不支持直接截屏，请截图后按 Ctrl+V 或选择图片扫码".to_string(),
+                            cx,
+                        );
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     fn reset_ui_on_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = AppView::Authenticator;
         self.view_menu_open = false;
@@ -215,7 +368,12 @@ impl MainWindow {
         self.selected_id = None;
         self.hovered_card_id = None;
         self.context_menu = None;
-        self.active_modal = None;
+        self.close_modal(window, cx);
+        if let Some((overlay, _)) = self.snip_overlay.take() {
+            overlay.update(cx, |o, cx| o.cancel(cx));
+        }
+        self.base64_view
+            .update(cx, |v, cx| v.sync_from_controller_session(cx));
         self.controller
             .update(cx, |c, cx| c.set_main_on_auth_view(true, cx));
         let lock_fh = self.lock_screen.read(cx).focus_handle_for_input(cx);
@@ -233,6 +391,8 @@ impl MainWindow {
             self.search_open = false;
             self.search_input.update(cx, |input, cx| input.clear(cx));
             self.selected_id = None;
+            self.base64_view
+                .update(cx, |v, cx| v.sync_from_controller_session(cx));
         }
         self.controller.update(cx, |c, cx| {
             c.set_main_on_auth_view(view == AppView::Authenticator, cx);
@@ -253,16 +413,12 @@ impl MainWindow {
         self.switch_view(AppView::Authenticator, window, cx);
         match action {
             MainWindowAction::OpenAddAccount => {
-                self.active_modal = Some(ActiveModal::Add {
-                    mode: AddMode::Manual,
-                    previews: Vec::new(),
-                });
+                self.open_add_modal(AddMode::Manual, Vec::new(), window, cx);
             }
             MainWindowAction::OpenSettings => {
-                self.active_modal = Some(ActiveModal::Settings);
+                self.open_settings_modal(window, cx);
             }
         }
-        cx.notify();
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
@@ -276,16 +432,12 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn on_new_account(&mut self, _: &NewAccount, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_new_account(&mut self, _: &NewAccount, window: &mut Window, cx: &mut Context<Self>) {
         if !self.controller.read(cx).status().unlocked {
             return;
         }
         self.fab_open = false;
-        self.active_modal = Some(ActiveModal::Add {
-            mode: AddMode::Manual,
-            previews: Vec::new(),
-        });
-        cx.notify();
+        self.open_add_modal(AddMode::Manual, Vec::new(), window, cx);
     }
 
     fn on_lock_vault(&mut self, _: &LockVault, _window: &mut Window, cx: &mut Context<Self>) {
@@ -298,33 +450,35 @@ impl MainWindow {
     fn on_paste_clipboard_qr(
         &mut self,
         _: &PasteClipboardQr,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.controller.read(cx).status().unlocked
             || self.active_view != AppView::Authenticator
-            || self.active_modal.is_some()
+            || self.modal.is_some()
         {
             return;
         }
         let core_state = self.controller.read(cx).core_state();
+        let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { core_state.decode_qr_from_clipboard() })
                 .await;
-            let _ = this.update(cx, |win, cx| match res {
-                Ok(previews) if !previews.is_empty() => {
-                    let mode = if previews.len() > 1 {
-                        AddMode::Batch
-                    } else {
-                        AddMode::Manual
-                    };
-                    win.active_modal = Some(ActiveModal::Add { mode, previews });
-                    cx.notify();
-                }
-                Ok(_) => win.show_toast("剪贴板图片中未找到有效二维码".to_string(), cx),
-                Err(err) => win.show_toast(format_error_message(&err), cx),
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = this.update(cx, |win, cx| match res {
+                    Ok(previews) if !previews.is_empty() => {
+                        let mode = if previews.len() > 1 {
+                            AddMode::Batch
+                        } else {
+                            AddMode::Manual
+                        };
+                        win.open_add_modal(mode, previews, window, cx);
+                    }
+                    Ok(_) => win.show_toast("剪贴板图片中未找到有效二维码".to_string(), cx),
+                    Err(err) => win.show_toast(format_error_message(&err), cx),
+                });
             });
         })
         .detach();
@@ -336,10 +490,14 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_modal.is_some() {
-            self.active_modal = None;
+        if let Some((overlay, _)) = self.snip_overlay.take() {
+            overlay.update(cx, |o, cx| o.cancel(cx));
             self.focus_handle.focus(window, cx);
             cx.notify();
+            return;
+        }
+        if self.modal.is_some() {
+            self.close_modal(window, cx);
             return;
         }
         if self.context_menu.is_some() {
@@ -367,7 +525,7 @@ impl MainWindow {
     }
 
     fn on_select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_view != AppView::Authenticator || self.active_modal.is_some() {
+        if self.active_view != AppView::Authenticator || self.modal.is_some() {
             return;
         }
         let visible = self.filtered_accounts(cx);
@@ -389,7 +547,7 @@ impl MainWindow {
     }
 
     fn on_select_prev(&mut self, _: &SelectPrev, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_view != AppView::Authenticator || self.active_modal.is_some() {
+        if self.active_view != AppView::Authenticator || self.modal.is_some() {
             return;
         }
         let visible = self.filtered_accounts(cx);
@@ -416,7 +574,7 @@ impl MainWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_view != AppView::Authenticator || self.active_modal.is_some() {
+        if self.active_view != AppView::Authenticator || self.modal.is_some() {
             return;
         }
         if let Some(id) = self.selected_id.clone() {
@@ -520,13 +678,9 @@ impl MainWindow {
                 "编辑名称与备注",
                 false,
                 palette,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
                     this.context_menu = None;
-                    this.active_modal = Some(ActiveModal::Edit {
-                        account: account_edit.clone(),
-                        reveal_open: false,
-                    });
-                    cx.notify();
+                    this.open_edit_modal(account_edit.clone(), false, window, cx);
                 }),
             ))
             .child(context_menu_item(
@@ -547,13 +701,9 @@ impl MainWindow {
                 "查看密钥 / 导出二维码",
                 false,
                 palette,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
                     this.context_menu = None;
-                    this.active_modal = Some(ActiveModal::Edit {
-                        account: account_reveal.clone(),
-                        reveal_open: true,
-                    });
-                    cx.notify();
+                    this.open_edit_modal(account_reveal.clone(), true, window, cx);
                 }),
             ))
             .child(div().h(px(1.0)).my(px(2.0)).bg(palette.divider))
@@ -564,10 +714,47 @@ impl MainWindow {
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
-                    this.active_modal = Some(ActiveModal::Delete(account_del.clone()));
+                    this.modal = Some(ModalInstance::Delete(account_del.clone()));
                     cx.notify();
                 }),
             ))
+    }
+
+    fn render_active_modal(
+        &self,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let modal = self.modal.as_ref()?;
+        Some(match modal {
+            ModalInstance::Add { entity, .. } => entity.clone().into_any_element(),
+            ModalInstance::Edit { entity, .. } => entity.clone().into_any_element(),
+            ModalInstance::Settings { entity, .. } => entity.clone().into_any_element(),
+            ModalInstance::Delete(account) => {
+                let target_id = account.id.clone();
+                let ent_cancel = cx.entity();
+                let ent_confirm = cx.entity();
+                render_confirm_delete_dialog(
+                    account,
+                    palette,
+                    move |_, window, cx| {
+                        ent_cancel.update(cx, |win, cx| win.close_modal(window, cx));
+                    },
+                    move |_, window, cx| {
+                        ent_confirm.update(cx, |win, cx| {
+                            if let Err(err) = win
+                                .controller
+                                .update(cx, |c, cx| c.delete_account(&target_id, cx))
+                            {
+                                win.show_toast(format_error_message(&err), cx);
+                            }
+                            win.close_modal(window, cx);
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+        })
     }
 }
 
@@ -691,10 +878,9 @@ impl Render for MainWindow {
                     this.context_menu = None;
                     cx.notify();
                 })),
-                on_open_settings: Box::new(cx.listener(|this, _, _, cx| {
+                on_open_settings: Box::new(cx.listener(|this, _, window, cx| {
                     this.overflow_menu_open = false;
-                    this.active_modal = Some(ActiveModal::Settings);
-                    cx.notify();
+                    this.open_settings_modal(window, cx);
                 })),
                 on_lock: Box::new(cx.listener(|this, _, _, cx| {
                     this.overflow_menu_open = false;
@@ -710,12 +896,8 @@ impl Render for MainWindow {
                     empty_state_view(
                         has_query,
                         palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_modal = Some(ActiveModal::Add {
-                                mode: AddMode::Manual,
-                                previews: Vec::new(),
-                            });
-                            cx.notify();
+                        cx.listener(|this, _, window, cx| {
+                            this.open_add_modal(AddMode::Manual, Vec::new(), window, cx);
                         }),
                     )
                     .into_any_element()
@@ -832,16 +1014,10 @@ impl Render for MainWindow {
                     .into_any_element()
                 }
             }
-            AppView::Base64 => div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.0))
-                .text_color(palette.text_secondary)
-                .child("Base64 解码视图加载中...")
-                .into_any_element(),
+            AppView::Base64 => self.base64_view.clone().into_any_element(),
         };
+
+        let modal_overlay = self.render_active_modal(palette, cx);
 
         div()
             .relative()
@@ -876,7 +1052,6 @@ impl Render for MainWindow {
                 }),
             )
             .child(top_bar)
-            // Dismissible `.bak` self-healing recovery notice banner
             .when_some(status.recovery_notice.clone(), |this, notice| {
                 this.child(
                     div()
@@ -911,7 +1086,9 @@ impl Render for MainWindow {
             })
             .child(body)
             .when(
-                self.active_view == AppView::Authenticator && self.active_modal.is_none(),
+                self.active_view == AppView::Authenticator
+                    && self.modal.is_none()
+                    && self.snip_overlay.is_none(),
                 |this| {
                     let ent_fab = cx.entity();
                     this.child(fab_menu_overlay(
@@ -924,25 +1101,17 @@ impl Render for MainWindow {
                             this.context_menu = None;
                             cx.notify();
                         }),
-                        move |action, _, _, cx| {
+                        move |action, _, window, cx| {
                             ent_fab.update(cx, |this, cx| {
                                 this.fab_open = false;
                                 match action {
                                     FabAction::Add(mode) => {
-                                        this.active_modal = Some(ActiveModal::Add {
-                                            mode,
-                                            previews: Vec::new(),
-                                        });
+                                        this.open_add_modal(mode, Vec::new(), window, cx);
                                     }
                                     FabAction::ScreenSnip => {
-                                        this.show_toast(
-                                            "请使用 Ctrl+V 识别剪贴板截图二维码或选择本地图片"
-                                                .to_string(),
-                                            cx,
-                                        );
+                                        this.start_screen_snip(window, cx);
                                     }
                                 }
-                                cx.notify();
                             });
                         },
                     ))
@@ -950,6 +1119,10 @@ impl Render for MainWindow {
             )
             .when_some(self.context_menu.clone(), |this, menu| {
                 this.child(self.render_context_menu(&menu, palette, cx))
+            })
+            .when_some(modal_overlay, |this, el| this.child(el))
+            .when_some(self.snip_overlay.as_ref(), |this, (overlay, _)| {
+                this.child(overlay.clone())
             })
             .when_some(self.toast_message.clone(), |this, msg| {
                 this.child(md_snackbar(msg, palette))
@@ -964,6 +1137,7 @@ mod tests {
 
     use super::*;
     use gpui::{AppContext, TestAppContext};
+    use liteauth_core::base64::Base64DecodeResult;
     use liteauth_core::otp::{OtpAlgorithm, OtpType};
     use liteauth_core::state::AppState;
     use liteauth_core::system::clipboard::{ClipboardBackend, InMemoryClipboardBackend};
@@ -971,8 +1145,11 @@ mod tests {
     use liteauth_core::vault::model::AddAccountInput;
     use liteauth_core::vault::storage::VaultStorage;
 
-    #[gpui::test]
-    fn main_window_search_keyboard_navigation_copy_and_lock(cx: &mut TestAppContext) {
+    fn make_test_state() -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        Arc<InMemoryClipboardBackend>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let cb = Arc::new(InMemoryClipboardBackend::default());
         let state = Arc::new(
@@ -988,6 +1165,12 @@ mod tests {
             )
             .unwrap(),
         );
+        (dir, state, cb)
+    }
+
+    #[gpui::test]
+    fn main_window_search_keyboard_navigation_copy_and_base64_session(cx: &mut TestAppContext) {
+        let (_dir, state, cb) = make_test_state();
         state
             .add_account(AddAccountInput {
                 issuer: "GitHub".into(),
@@ -1023,7 +1206,6 @@ mod tests {
             main_win.update(app, |win, cx| {
                 assert_eq!(win.filtered_accounts(cx).len(), 2);
 
-                // Keyboard Down -> selects first account; Enter -> copies unspaced 6-digit OTP
                 win.on_select_next(&SelectNext, window, cx);
                 win.on_activate_selected(&ActivateSelected, window, cx);
                 let copied = cb.get_text().unwrap().unwrap();
@@ -1032,23 +1214,60 @@ mod tests {
             });
         });
 
-        // After GPUI flushes AppEvent::ShowToast subscription, toast is visible
         visual_cx.update(|window, app| {
             main_win.update(app, |win, cx| {
                 assert!(win.toast_message().unwrap().contains("已复制验证码"));
 
-                // Search narrows list to matching account
                 win.search_input
                     .update(cx, |input, cx| input.set_text("aws", cx));
                 assert_eq!(win.filtered_accounts(cx).len(), 1);
                 assert_eq!(win.filtered_accounts(cx)[0].issuer, "AWS");
 
-                // Switch view to Base64 and back
+                // Switch to Base64 view, decode text via clipboard paste, switch away and back -> preserved!
                 win.switch_view(AppView::Base64, window, cx);
                 assert_eq!(win.active_view(), AppView::Base64);
                 assert!(!controller.read(cx).is_clock_active());
+
+                cb.set_text("SGVsbG8sIEdQVUkh").unwrap();
+                win.base64_view.update(cx, |b64, cx| {
+                    b64.sync_from_controller_session(cx);
+                });
+                controller.update(cx, |c, _| {
+                    c.set_base64_session(crate::app_controller::Base64SessionState {
+                        raw_input: "SGVsbG8sIEdQVUkh".into(),
+                        ..Default::default()
+                    });
+                });
                 win.switch_view(AppView::Authenticator, window, cx);
                 assert!(controller.read(cx).is_clock_active());
+                win.switch_view(AppView::Base64, window, cx);
+                assert!(matches!(
+                    win.base64_view.read(cx).decode_result(),
+                    Base64DecodeResult::Ok(ok) if ok.text == "Hello, GPUI!"
+                ));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn main_window_modals_open_and_dismiss_via_escape(cx: &mut TestAppContext) {
+        let (_dir, state, _cb) = make_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+
+        visual_cx.update(|window, app| {
+            main_win.update(app, |win, cx| {
+                assert!(!win.has_modal());
+                win.on_new_account(&NewAccount, window, cx);
+                assert!(win.has_modal());
+                win.on_dismiss_or_hide(&DismissOrHide, window, cx);
+                assert!(!win.has_modal());
+
+                win.open_settings_modal(window, cx);
+                assert!(win.has_modal());
+                win.on_dismiss_or_hide(&DismissOrHide, window, cx);
+                assert!(!win.has_modal());
             });
         });
     }

@@ -17,7 +17,7 @@ pub enum FabAction {
     ScreenSnip,
 }
 
-const FAB_ITEMS: &[(FabAction, &'static str, &'static str)] = &[
+const FAB_ITEMS: &[(FabAction, &str, &str)] = &[
     (
         FabAction::Add(AddMode::Manual),
         "icons/key.svg",

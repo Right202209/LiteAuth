@@ -11,10 +11,11 @@ pub fn md_modal(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     palette: ThemePalette,
-    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + Clone + 'static,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     body: AnyElement,
 ) -> impl IntoElement {
-    let backdrop_close = on_close.clone();
+    let on_close = std::rc::Rc::new(on_close);
+    let backdrop_close = std::rc::Rc::clone(&on_close);
     div()
         .id(id)
         .absolute()
@@ -71,7 +72,7 @@ pub fn md_modal(
                             18.0,
                             false,
                             palette,
-                            on_close,
+                            move |ev, window, cx| on_close(ev, window, cx),
                         )),
                 )
                 .child(
