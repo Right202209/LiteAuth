@@ -323,7 +323,7 @@ impl SettingsModal {
                     match save_backup_file_bytes(&filename, bytes).await {
                         Ok(Some(_)) => Ok(true),
                         Ok(None) => Ok(false),
-                        Err(io_err) => Err(format!("保存备份文件失败：{io_err}")),
+                        Err(err) => Err(err.user_message()),
                     }
                 }
                 Err(err) => Err(format_error_message(&err)),

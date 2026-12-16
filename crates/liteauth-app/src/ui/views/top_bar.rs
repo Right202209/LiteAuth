@@ -1,4 +1,6 @@
-use gpui::{div, prelude::*, px, App, ClickEvent, Entity, IntoElement, Window};
+use gpui::{
+    div, prelude::*, px, AnyElement, App, ClickEvent, Entity, IntoElement, MouseButton, Window,
+};
 
 use crate::app_controller::AppView;
 use crate::theme::ThemePalette;
@@ -8,11 +10,9 @@ use crate::ui::primitives::text_input::TextInput;
 
 pub struct TopBarProps {
     pub active_view: AppView,
-    pub view_menu_open: bool,
     pub overflow_menu_open: bool,
     pub search_open: bool,
     pub always_on_top: bool,
-    pub can_lock: bool,
     pub search_input: Entity<TextInput>,
     pub palette: ThemePalette,
 }
@@ -22,27 +22,41 @@ pub type ViewSelectHandler = Box<dyn Fn(AppView, &ClickEvent, &mut Window, &mut 
 
 pub struct TopBarCallbacks {
     pub on_toggle_view_menu: TopBarClickHandler,
-    pub on_select_view: ViewSelectHandler,
     pub on_toggle_search: TopBarClickHandler,
     pub on_clear_search: TopBarClickHandler,
     pub on_toggle_always_on_top: TopBarClickHandler,
     pub on_toggle_overflow: TopBarClickHandler,
-    pub on_open_settings: TopBarClickHandler,
-    pub on_lock: TopBarClickHandler,
 }
 
-/// Top navigation bar: title view switcher dropdown, expandable search pill, Always-on-Top pin,
-/// search button, and `⋮` overflow menu.
+pub struct TopBarMenusProps {
+    pub active_view: AppView,
+    pub view_menu_open: bool,
+    pub overflow_menu_open: bool,
+    pub can_lock: bool,
+    pub palette: ThemePalette,
+}
+
+pub type TopBarDismissHandler = Box<dyn Fn(&mut Window, &mut App)>;
+
+pub struct TopBarMenusCallbacks {
+    pub on_select_view: ViewSelectHandler,
+    pub on_open_settings: TopBarClickHandler,
+    pub on_lock: TopBarClickHandler,
+    pub on_dismiss: TopBarDismissHandler,
+}
+
+/// Top navigation bar: title view switcher trigger, expandable search pill, Always-on-Top pin,
+/// search button, and `⋮` overflow trigger.
+///
+/// Dropdown menus are rendered via [`render_top_bar_menus`] as a top-level overlay sibling in
+/// `MainWindow` so they always paint above the account list and Base64 view content.
 pub fn render_top_bar(props: TopBarProps, callbacks: TopBarCallbacks) -> impl IntoElement {
     let palette = props.palette;
     let on_toggle_view_menu = callbacks.on_toggle_view_menu;
-    let on_select_view = callbacks.on_select_view;
     let on_toggle_search = callbacks.on_toggle_search;
     let on_clear_search = callbacks.on_clear_search;
     let on_toggle_always_on_top = callbacks.on_toggle_always_on_top;
     let on_toggle_overflow = callbacks.on_toggle_overflow;
-    let on_open_settings = callbacks.on_open_settings;
-    let on_lock = callbacks.on_lock;
 
     let title_label = match props.active_view {
         AppView::Authenticator => "LiteAuth",
@@ -154,120 +168,172 @@ pub fn render_top_bar(props: TopBarProps, callbacks: TopBarCallbacks) -> impl In
                     },
                 )),
         )
-        // View switcher dropdown menu
-        .when(props.view_menu_open, |this| {
-            let select_auth = std::rc::Rc::new(on_select_view);
-            let select_b64 = std::rc::Rc::clone(&select_auth);
-            this.child(
+}
+
+/// Renders open top-bar dropdown menus (`view_menu` / `overflow_menu`) inside a full-viewport
+/// transparent dismiss layer mounted after main body content in `MainWindow`.
+///
+/// The dismiss layer uses `.occlude()` so outside clicks and second clicks on the top-bar trigger
+/// buttons cleanly close the open menu without double-toggling or clicking through to underlying
+/// cards/buttons.
+pub fn render_top_bar_menus(
+    props: TopBarMenusProps,
+    callbacks: TopBarMenusCallbacks,
+) -> Option<AnyElement> {
+    let palette = props.palette;
+    let on_select_view = callbacks.on_select_view;
+    let on_open_settings = callbacks.on_open_settings;
+    let on_lock = callbacks.on_lock;
+    let on_dismiss = callbacks.on_dismiss;
+
+    let menu = if props.view_menu_open {
+        let select_auth = std::rc::Rc::new(on_select_view);
+        let select_b64 = std::rc::Rc::clone(&select_auth);
+        div()
+            .id("topbar-view-menu")
+            .absolute()
+            .left(px(12.0))
+            .top(px(48.0))
+            .w(px(210.0))
+            .p(px(6.0))
+            .rounded(px(12.0))
+            .bg(palette.surface_elevated)
+            .border_1()
+            .border_color(palette.divider)
+            .shadow_lg()
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(view_menu_item(
+                "view-switch-auth",
+                "icons/shield-key.svg",
+                "LiteAuth（2FA 验证）",
+                props.active_view == AppView::Authenticator,
+                palette,
+                move |ev, window, cx| {
+                    cx.stop_propagation();
+                    select_auth(AppView::Authenticator, ev, window, cx);
+                },
+            ))
+            .child(view_menu_item(
+                "view-switch-b64",
+                "icons/code.svg",
+                "Base64 解码",
+                props.active_view == AppView::Base64,
+                palette,
+                move |ev, window, cx| {
+                    cx.stop_propagation();
+                    select_b64(AppView::Base64, ev, window, cx);
+                },
+            ))
+            .into_any_element()
+    } else if props.overflow_menu_open {
+        div()
+            .id("topbar-overflow-menu")
+            .absolute()
+            .right(px(12.0))
+            .top(px(48.0))
+            .w(px(184.0))
+            .p(px(6.0))
+            .rounded(px(12.0))
+            .bg(palette.surface_elevated)
+            .border_1()
+            .border_color(palette.divider)
+            .shadow_lg()
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
                 div()
-                    .absolute()
-                    .left(px(12.0))
-                    .top(px(48.0))
-                    .w(px(210.0))
-                    .p(px(6.0))
-                    .rounded(px(12.0))
-                    .bg(palette.surface_elevated)
-                    .border_1()
-                    .border_color(palette.divider)
-                    .shadow_lg()
+                    .id("overflow-settings-item")
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(view_menu_item(
-                        "view-switch-auth",
-                        "icons/shield-key.svg",
-                        "LiteAuth（2FA 验证）",
-                        props.active_view == AppView::Authenticator,
-                        palette,
-                        move |ev, window, cx| {
-                            cx.stop_propagation();
-                            select_auth(AppView::Authenticator, ev, window, cx);
-                        },
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.surface_hover))
+                    .on_click(move |ev, window, cx| {
+                        cx.stop_propagation();
+                        on_open_settings(ev, window, cx);
+                    })
+                    .child(render_icon(
+                        "icons/settings.svg",
+                        16.0,
+                        palette.text_secondary,
                     ))
-                    .child(view_menu_item(
-                        "view-switch-b64",
-                        "icons/code.svg",
-                        "Base64 解码",
-                        props.active_view == AppView::Base64,
-                        palette,
-                        move |ev, window, cx| {
-                            cx.stop_propagation();
-                            select_b64(AppView::Base64, ev, window, cx);
-                        },
-                    )),
-            )
-        })
-        // Right overflow menu
-        .when(props.overflow_menu_open, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .right(px(12.0))
-                    .top(px(48.0))
-                    .w(px(184.0))
-                    .p(px(6.0))
-                    .rounded(px(12.0))
-                    .bg(palette.surface_elevated)
-                    .border_1()
-                    .border_color(palette.divider)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
                     .child(
                         div()
-                            .id("overflow-settings-item")
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(palette.surface_hover))
-                            .on_click(move |ev, window, cx| {
-                                cx.stop_propagation();
-                                on_open_settings(ev, window, cx);
-                            })
-                            .child(render_icon(
-                                "icons/settings.svg",
-                                16.0,
-                                palette.text_secondary,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(palette.text_primary)
-                                    .child("设置与备份"),
-                            ),
-                    )
-                    .when(props.can_lock, |menu| {
-                        menu.child(
-                            div()
-                                .id("overflow-lock-item")
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(8.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(palette.surface_hover))
-                                .on_click(move |ev, window, cx| {
-                                    cx.stop_propagation();
-                                    on_lock(ev, window, cx);
-                                })
-                                .child(render_icon("icons/lock.svg", 16.0, palette.text_secondary))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(palette.text_primary)
-                                        .child("立即锁定 (Ctrl+L)"),
-                                ),
-                        )
-                    }),
+                            .text_size(px(13.0))
+                            .text_color(palette.text_primary)
+                            .child("设置与备份"),
+                    ),
             )
-        })
+            .when(props.can_lock, |menu| {
+                menu.child(
+                    div()
+                        .id("overflow-lock-item")
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(palette.surface_hover))
+                        .on_click(move |ev, window, cx| {
+                            cx.stop_propagation();
+                            on_lock(ev, window, cx);
+                        })
+                        .child(render_icon("icons/lock.svg", 16.0, palette.text_secondary))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(palette.text_primary)
+                                .child("立即锁定 (Ctrl+L)"),
+                        ),
+                )
+            })
+            .into_any_element()
+    } else {
+        return None;
+    };
+
+    let dismiss_left = std::rc::Rc::new(on_dismiss);
+    let dismiss_right = std::rc::Rc::clone(&dismiss_left);
+
+    Some(
+        div()
+            .id("topbar-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                dismiss_left(window, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                cx.stop_propagation();
+                dismiss_right(window, cx);
+            })
+            .child(menu)
+            .into_any_element(),
+    )
 }
 
 fn view_menu_item(

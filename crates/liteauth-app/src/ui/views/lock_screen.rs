@@ -53,6 +53,7 @@ impl LockScreen {
                 TextInputEvent::Submit => {
                     this.submit_unlock(cx);
                 }
+                TextInputEvent::MaxLengthExceeded { .. } => {}
             },
         );
 

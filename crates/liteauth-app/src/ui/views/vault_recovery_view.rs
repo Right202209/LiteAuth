@@ -69,15 +69,25 @@ impl VaultRecoveryView {
         if self.busy {
             return;
         }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let picked = pick_backup_file_bytes().await;
             let _ = this.update(cx, |view, cx| {
-                if let Some((name, bytes)) = picked {
-                    view.backup_filename = Some(name);
-                    view.backup_bytes = Some(bytes);
-                    view.error = None;
-                    cx.notify();
+                view.busy = false;
+                match picked {
+                    Ok(Some((name, bytes))) => {
+                        view.backup_filename = Some(name);
+                        view.backup_bytes = Some(bytes);
+                        view.error = None;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        view.error = Some(err.user_message());
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();

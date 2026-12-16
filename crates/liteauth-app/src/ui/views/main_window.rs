@@ -28,7 +28,10 @@ use crate::ui::views::fab_menu::{fab_menu_overlay, AddMode, FabAction};
 use crate::ui::views::lock_screen::LockScreen;
 use crate::ui::views::screen_snip_overlay::{ScreenSnipEvent, ScreenSnipOverlay};
 use crate::ui::views::settings_modal::{SettingsModal, SettingsModalClosed};
-use crate::ui::views::top_bar::{render_top_bar, TopBarCallbacks, TopBarProps};
+use crate::ui::views::top_bar::{
+    render_top_bar, render_top_bar_menus, TopBarCallbacks, TopBarMenusCallbacks, TopBarMenusProps,
+    TopBarProps,
+};
 use crate::ui::views::vault_recovery_view::VaultRecoveryView;
 
 #[derive(Clone)]
@@ -152,6 +155,7 @@ impl MainWindow {
                 TextInputEvent::Submit => {
                     this.on_activate_selected(&ActivateSelected, window, cx);
                 }
+                TextInputEvent::MaxLengthExceeded { .. } => {}
             },
         ));
 
@@ -460,6 +464,10 @@ impl MainWindow {
         {
             return;
         }
+        self.view_menu_open = false;
+        self.overflow_menu_open = false;
+        self.fab_open = false;
+        self.context_menu = None;
         self.search_open = true;
         let fh = self.search_input.focus_handle(cx);
         fh.focus(window, cx);
@@ -473,7 +481,10 @@ impl MainWindow {
         {
             return;
         }
+        self.view_menu_open = false;
+        self.overflow_menu_open = false;
         self.fab_open = false;
+        self.context_menu = None;
         self.open_add_modal(AddMode::Manual, Vec::new(), window, cx);
     }
 
@@ -880,11 +891,9 @@ impl Render for MainWindow {
         let top_bar = render_top_bar(
             TopBarProps {
                 active_view: self.active_view,
-                view_menu_open: self.view_menu_open,
                 overflow_menu_open: self.overflow_menu_open,
                 search_open: self.search_open,
                 always_on_top: status.settings.always_on_top,
-                can_lock: status.auth_mode == AuthMode::MasterPassword,
                 search_input: self.search_input.clone(),
                 palette,
             },
@@ -896,11 +905,6 @@ impl Render for MainWindow {
                     this.context_menu = None;
                     cx.notify();
                 })),
-                on_select_view: Box::new(move |view, _, window, cx| {
-                    ent_select_view.update(cx, |this, cx| {
-                        this.switch_view(view, window, cx);
-                    });
-                }),
                 on_toggle_search: Box::new(cx.listener(|this, _, window, cx| {
                     this.search_open = true;
                     let fh = this.search_input.focus_handle(cx);
@@ -924,6 +928,23 @@ impl Render for MainWindow {
                     this.context_menu = None;
                     cx.notify();
                 })),
+            },
+        );
+        let ent_dismiss_menus = cx.entity();
+        let top_bar_menus = render_top_bar_menus(
+            TopBarMenusProps {
+                active_view: self.active_view,
+                view_menu_open: self.view_menu_open,
+                overflow_menu_open: self.overflow_menu_open,
+                can_lock: status.auth_mode == AuthMode::MasterPassword,
+                palette,
+            },
+            TopBarMenusCallbacks {
+                on_select_view: Box::new(move |view, _, window, cx| {
+                    ent_select_view.update(cx, |this, cx| {
+                        this.switch_view(view, window, cx);
+                    });
+                }),
                 on_open_settings: Box::new(cx.listener(|this, _, window, cx| {
                     this.overflow_menu_open = false;
                     this.open_settings_modal(window, cx);
@@ -932,6 +953,13 @@ impl Render for MainWindow {
                     this.overflow_menu_open = false;
                     this.controller.update(cx, |c, cx| c.lock_vault(cx));
                 })),
+                on_dismiss: Box::new(move |_, cx| {
+                    ent_dismiss_menus.update(cx, |this, cx| {
+                        this.view_menu_open = false;
+                        this.overflow_menu_open = false;
+                        cx.notify();
+                    });
+                }),
             },
         );
 
@@ -1007,6 +1035,8 @@ impl Render for MainWindow {
                                                     account: acc_menu.clone(),
                                                     position: ev.position(),
                                                 });
+                                                win.view_menu_open = false;
+                                                win.overflow_menu_open = false;
                                                 win.fab_open = false;
                                                 cx.notify();
                                             });
@@ -1017,6 +1047,8 @@ impl Render for MainWindow {
                                                     account: acc_ctx.clone(),
                                                     position: ev.position,
                                                 });
+                                                win.view_menu_open = false;
+                                                win.overflow_menu_open = false;
                                                 win.fab_open = false;
                                                 cx.notify();
                                             });
@@ -1166,6 +1198,7 @@ impl Render for MainWindow {
             .when_some(self.context_menu.clone(), |this, menu| {
                 this.child(self.render_context_menu(&menu, window.viewport_size(), palette, cx))
             })
+            .when_some(top_bar_menus, |this, el| this.child(el))
             .when_some(modal_overlay, |this, el| this.child(el))
             .when_some(self.snip_overlay.as_ref(), |this, (overlay, _)| {
                 this.child(overlay.clone())
@@ -1315,6 +1348,137 @@ mod tests {
                 win.on_dismiss_or_hide(&DismissOrHide, window, cx);
                 assert!(!win.has_modal());
             });
+        });
+    }
+
+    #[gpui::test]
+    fn main_window_base64_ctrl_v_oversized_paste_shows_toast(cx: &mut TestAppContext) {
+        let (_dir, state, _cb) = make_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+
+        let oversized = "A".repeat(liteauth_core::base64::MAX_BASE64_INPUT_CHARS + 1);
+        visual_cx.update(|window, app| {
+            main_win.update(app, |win, cx| {
+                win.switch_view(AppView::Base64, window, cx);
+            });
+            app.write_to_clipboard(gpui::ClipboardItem::new_string(oversized));
+            let b64_input = main_win.read(app).base64_view.read(app).input_entity();
+            b64_input.update(app, |ti, cx| {
+                ti.paste_from_clipboard_for_test(window, cx);
+            });
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_window, app| {
+            let toast = main_win.read(app).toast_message().map(str::to_owned);
+            assert!(
+                toast
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("超过 1 MB 上限")),
+                "expected oversized toast, got {toast:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn top_bar_menus_occlude_underlying_account_list_clicks(cx: &mut TestAppContext) {
+        let (_dir, state, cb) = make_test_state();
+        state
+            .add_account(AddAccountInput {
+                issuer: "GitHub".into(),
+                name: "alice@example.com".into(),
+                note: String::new(),
+                secret: "JBSWY3DPEHPK3PXP".into(),
+                otp_type: OtpType::Totp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap();
+
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+
+        // Open view-switcher dropdown menu and click where the "Base64 解码" item sits over the
+        // first account card. Because the menu is mounted above the body with `.occlude()`, the
+        // click switches to Base64 view instead of copying the underlying account's OTP.
+        visual_cx.update(|_window, app| {
+            main_win.update(app, |win, cx| {
+                win.view_menu_open = true;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.simulate_click(gpui::point(px(100.0), px(102.0)), gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_window, app| {
+            assert_eq!(main_win.read(app).active_view(), AppView::Base64);
+            assert!(!main_win.read(app).view_menu_open);
+            assert!(cb.get_text().unwrap().is_none());
+        });
+
+        // Switch back and open the overflow menu; clicking "设置与备份" opens SettingsModal.
+        visual_cx.update(|window, app| {
+            main_win.update(app, |win, cx| {
+                win.switch_view(AppView::Authenticator, window, cx);
+                win.overflow_menu_open = true;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+
+        let viewport_w = visual_cx.update(|window, _| window.viewport_size().width);
+        visual_cx.simulate_click(
+            gpui::point(viewport_w - px(80.0), px(72.0)),
+            gpui::Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_window, app| {
+            assert!(main_win.read(app).has_modal());
+            assert!(!main_win.read(app).overflow_menu_open);
+        });
+
+        // Close SettingsModal, open view menu via trigger click, then verify clicking the trigger
+        // button again cleanly closes it instead of double-toggling, and clicking outside over the
+        // account card dismisses without copying the OTP.
+        visual_cx.update(|window, app| {
+            main_win.update(app, |win, cx| {
+                win.close_modal(window, cx);
+            });
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.simulate_click(gpui::point(px(60.0), px(26.0)), gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|_window, app| {
+            assert!(main_win.read(app).view_menu_open);
+        });
+
+        // Clicking trigger button a second time closes the menu via the occluding backdrop
+        visual_cx.simulate_click(gpui::point(px(60.0), px(26.0)), gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|_window, app| {
+            assert!(!main_win.read(app).view_menu_open);
+        });
+
+        // Re-open menu and click outside over the first account card: closes menu, does NOT copy
+        visual_cx.simulate_click(gpui::point(px(60.0), px(26.0)), gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.simulate_click(
+            gpui::point(viewport_w - px(40.0), px(100.0)),
+            gpui::Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+        visual_cx.update(|_window, app| {
+            assert!(!main_win.read(app).view_menu_open);
+            assert!(cb.get_text().unwrap().is_none());
         });
     }
 }

@@ -16,10 +16,11 @@ use crate::actions::{
 };
 use crate::theme::ThemePalette;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextInputEvent {
     Change,
     Submit,
+    MaxLengthExceeded { limit: usize },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -385,6 +386,15 @@ impl TextInput {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn paste_from_clipboard_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_paste(&InputPaste, window, cx);
+    }
+
     fn on_paste(&mut self, _: &InputPaste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx
             .read_from_clipboard()
@@ -534,6 +544,7 @@ impl EntityInputHandler for TextInput {
             let current_chars = self.content.chars().count();
             let added_chars = sanitized.chars().count();
             if current_chars - removed_chars + added_chars > limit {
+                cx.emit(TextInputEvent::MaxLengthExceeded { limit });
                 return;
             }
         }
@@ -581,6 +592,7 @@ impl EntityInputHandler for TextInput {
             let current_chars = self.content.chars().count();
             let added_chars = sanitized.chars().count();
             if current_chars - removed_chars + added_chars > limit {
+                cx.emit(TextInputEvent::MaxLengthExceeded { limit });
                 return;
             }
         }
@@ -1016,5 +1028,42 @@ mod tests {
                 assert_eq!(reversed.as_deref(), Some("•••"));
             });
         });
+    }
+
+    #[gpui::test]
+    fn text_input_emits_max_length_exceeded_on_oversized_paste(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let exceeded = Rc::new(Cell::new(None));
+        let palette = ThemePalette::light();
+        let (input, visual_cx) = cx.add_window_view(|_window, cx| {
+            TextInput::new(
+                TextInputOptions {
+                    max_chars: Some(4),
+                    ..Default::default()
+                },
+                palette,
+                cx,
+            )
+        });
+
+        let exceeded_clone = Rc::clone(&exceeded);
+        let _sub = visual_cx.update(|_window, app| {
+            app.subscribe(&input, move |_, ev: &TextInputEvent, _| {
+                if let TextInputEvent::MaxLengthExceeded { limit } = *ev {
+                    exceeded_clone.set(Some(limit));
+                }
+            })
+        });
+
+        visual_cx.update(|window, app| {
+            app.write_to_clipboard(ClipboardItem::new_string("12345".into()));
+            input.update(app, |ti, cx| {
+                ti.on_paste(&InputPaste, window, cx);
+                assert!(ti.is_empty());
+            });
+        });
+        assert_eq!(exceeded.get(), Some(4));
     }
 }

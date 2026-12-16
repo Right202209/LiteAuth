@@ -125,6 +125,7 @@ impl QuickPopupWindow {
                 TextInputEvent::Submit => {
                     this.on_activate_selected(&ActivateSelected, window, cx);
                 }
+                TextInputEvent::MaxLengthExceeded { .. } => {}
             },
         ));
         subs.push(cx.subscribe_in(
@@ -140,6 +141,7 @@ impl QuickPopupWindow {
                 TextInputEvent::Submit => {
                     this.submit_inline_unlock(cx);
                 }
+                TextInputEvent::MaxLengthExceeded { .. } => {}
             },
         ));
         subs.push(cx.observe_window_activation(window, |this, window, cx| {

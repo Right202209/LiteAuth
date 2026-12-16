@@ -374,20 +374,22 @@ impl AddAccountModal {
 
         cx.spawn(async move |this, cx| {
             let picked = pick_qr_image_bytes().await;
-            let decoded = match picked {
-                Some(bytes) => Some(
+            let outcome = match picked {
+                Ok(Some(bytes)) => Some(
                     cx.background_executor()
                         .spawn(async move { core_state.decode_qr_image_bytes(&bytes) })
-                        .await,
+                        .await
+                        .map_err(|err| format_error_message(&err)),
                 ),
-                None => None,
+                Ok(None) => None,
+                Err(err) => Some(Err(err.user_message())),
             };
             let _ = this.update(cx, |modal, cx| {
                 modal.busy = false;
-                if let Some(res) = decoded {
+                if let Some(res) = outcome {
                     match res {
                         Ok(items) => modal.apply_parsed_previews(items, Vec::new(), cx),
-                        Err(err) => modal.error = Some(format_error_message(&err)),
+                        Err(msg) => modal.error = Some(msg),
                     }
                 }
                 cx.notify();
@@ -500,15 +502,22 @@ impl AddAccountModal {
             return;
         }
         self.busy = true;
+        self.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let picked = pick_backup_file_bytes().await;
             let _ = this.update(cx, |modal, cx| {
                 modal.busy = false;
-                if let Some((name, bytes)) = picked {
-                    modal.backup_filename = Some(name);
-                    modal.backup_bytes = Some(bytes);
-                    modal.error = None;
+                match picked {
+                    Ok(Some((name, bytes))) => {
+                        modal.backup_filename = Some(name);
+                        modal.backup_bytes = Some(bytes);
+                        modal.error = None;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        modal.error = Some(err.user_message());
+                    }
                 }
                 cx.notify();
             });

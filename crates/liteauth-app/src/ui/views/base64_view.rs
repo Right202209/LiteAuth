@@ -71,10 +71,16 @@ impl Base64DecoderView {
         let _input_sub = cx.subscribe_in(
             &input,
             window,
-            |this, _, ev: &TextInputEvent, _window, cx| {
-                if matches!(ev, TextInputEvent::Change) {
+            |this, _, ev: &TextInputEvent, _window, cx| match ev {
+                TextInputEvent::Change => {
                     this.on_input_changed(cx);
                 }
+                TextInputEvent::MaxLengthExceeded { .. } => {
+                    this.controller.update(cx, |c, cx| {
+                        c.notify_toast("输入内容超过 1 MB 上限，请分段解码".to_string(), cx);
+                    });
+                }
+                TextInputEvent::Submit => {}
             },
         );
 
@@ -120,6 +126,11 @@ impl Base64DecoderView {
 
     pub fn decode_result(&self) -> &Base64DecodeResult {
         &self.decode_result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn input_entity(&self) -> Entity<TextInput> {
+        self.input.clone()
     }
 
     fn persist_session(&self, raw: String, cx: &mut Context<Self>) {
