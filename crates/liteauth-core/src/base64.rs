@@ -381,7 +381,7 @@ fn validate_and_normalize_payload(raw: &str) -> NormalizedOutcome {
     }
 
     if let Some(pad_raw_idx) = first_pad_raw_idx {
-        if compact.len() % 4 != 0 {
+        if !compact.len().is_multiple_of(4) {
             return NormalizedOutcome::Error(Base64DecodeError {
                 message: format!(
                     "第 {} 个字符 \"=\" 处填充长度无效：带填充符 \"=\" 的 Base64 长度必须为 4 的倍数",

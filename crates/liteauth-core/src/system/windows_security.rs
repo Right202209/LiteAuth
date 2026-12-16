@@ -8,7 +8,7 @@ pub fn set_window_display_affinity(hwnd: isize, exclude_from_capture: bool) -> R
         SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
     };
 
-    // SAFETY: `hwnd` is provided directly by the active Tauri main window handle.
+    // SAFETY: `hwnd` is provided directly by the active native GPUI window handle.
     if !exclude_from_capture {
         let ok = unsafe { SetWindowDisplayAffinity(hwnd as _, WDA_NONE) };
         if ok == 0 {

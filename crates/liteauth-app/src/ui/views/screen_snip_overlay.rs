@@ -246,7 +246,7 @@ impl Render for ScreenSnipOverlay {
 fn decode_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let mut rgba = image::load_from_memory(png_bytes).ok()?.into_rgba8();
     // GPUI RenderImage expects BGRA pixel order on desktop backends
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let frame = image::Frame::new(rgba);

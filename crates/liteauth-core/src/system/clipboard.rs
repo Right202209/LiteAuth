@@ -6,7 +6,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{LiteAuthError, Result};
 
-/// Platform-abstracted clipboard backend (Win32 via `arboard` on Windows; mockable in tests).
+/// Platform-abstracted clipboard backend (`arboard` on Windows/Linux; mockable in tests).
 pub trait ClipboardBackend: Send + Sync {
     fn get_text(&self) -> Result<Option<String>>;
     fn set_text(&self, text: &str) -> Result<()>;

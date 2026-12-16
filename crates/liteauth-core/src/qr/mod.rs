@@ -312,7 +312,7 @@ pub fn capture_virtual_screen_raw_png() -> Result<(u32, u32, Zeroizing<Vec<u8>>)
         }
 
         // Convert BGRA -> RGBA in place
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             px[3] = 255;
         }

@@ -67,7 +67,7 @@ pub fn normalize_secret_preview(raw: &str) -> String {
         .collect()
 }
 
-/// Immediate client-side validation feedback for Base32 secrets matching backend rules
+/// Immediate UI validation feedback for Base32 secrets matching core vault rules
 /// (distinguishes illegal characters vs length < 16 chars / 80 bits).
 pub fn validate_base32_secret_input(raw: &str) -> Option<&'static str> {
     let normalized = Zeroizing::new(normalize_secret_preview(raw));

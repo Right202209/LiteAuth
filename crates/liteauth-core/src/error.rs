@@ -1,7 +1,7 @@
 use serde::Serialize;
 use thiserror::Error;
 
-/// Structured, secret-safe error codes exposed across the IPC boundary.
+/// Structured, secret-safe error codes exposed across the core/UI boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
@@ -102,7 +102,7 @@ impl LiteAuthError {
     }
 }
 
-/// Safe IPC error payload returned to the frontend (never contains secrets or OTP codes).
+/// Safe structured error payload returned to the UI layer (never contains secrets or OTP codes).
 #[derive(Debug, Clone, Serialize)]
 pub struct IpcError {
     pub code: ErrorCode,

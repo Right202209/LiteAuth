@@ -188,7 +188,7 @@ fn start_linux_tray(state: Arc<AppState>, tx: Sender<DesktopCommand>) -> TrayHan
         .map(|(w, h, rgba)| {
             // StatusNotifierItem expects network-byte-order ARGB32 pixels
             let mut argb = Vec::with_capacity(rgba.len());
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 argb.push(px[3]);
                 argb.push(px[0]);
                 argb.push(px[1]);

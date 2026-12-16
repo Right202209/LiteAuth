@@ -92,7 +92,7 @@ pub struct SystemClockInfo {
     pub unix_ms: u64,
 }
 
-/// Core thread-safe application state shared across all IPC commands.
+/// Core thread-safe application state shared across UI views and desktop shell handlers.
 pub struct AppState {
     vault: Mutex<VaultService>,
     clipboard: ClipboardManager,
@@ -938,7 +938,7 @@ mod tests {
             })
             .unwrap();
 
-        // Duplicate account rejected through AppState IPC boundary
+        // Duplicate account rejected through AppState boundary
         let dup_err = state
             .add_account(AddAccountInput {
                 issuer: "GitHub Dup".into(),

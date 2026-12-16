@@ -131,7 +131,7 @@ impl Default for VaultData {
     }
 }
 
-/// Safe frontend DTO: carries metadata and live OTP code, NEVER the Base32 secret.
+/// Safe UI DTO: carries metadata and live OTP code, NEVER the Base32 secret.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct AccountOtpView {
     pub id: String,

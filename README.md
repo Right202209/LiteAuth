@@ -57,7 +57,7 @@ LiteAuth 是一款面向 **Windows 10 / 11** 与 **Linux** 桌面的轻量级、
 
 ### 环境要求
 
-- **Rust** stable（1.100+，含 `rustfmt` 与 `clippy`）
+- **Rust** stable（1.95+，含 `rustfmt` 与 `clippy`）
 - **Windows**：Windows 10/11 + MSVC 工具链。
 - **Linux**：Wayland / X11 + Vulkan / fontconfig / freetype / dbus 开发库（如 `libwayland-dev`、`libxkbcommon-dev`、`libvulkan-dev`、`libfontconfig1-dev`、`libfreetype-dev`、`libdbus-1-dev`；启用 `--features x11` 另需 `libxcb1-dev`、`libxkbcommon-x11-dev`）。
 
