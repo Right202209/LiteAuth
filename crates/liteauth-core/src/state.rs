@@ -10,8 +10,9 @@ use crate::error::{IpcError, LiteAuthError, Result};
 use crate::otp::migration::{parse_migration_uri, parse_migration_uri_detailed};
 use crate::otp::uri::{parse_otpauth_uri, ParsedOtpAccount};
 use crate::qr::{
-    capture_virtual_screen_png, decode_qr_from_cropped_png, decode_qr_from_image_bytes,
-    decode_qr_from_rgba, parse_qr_payloads_to_accounts, ScreenCapturePreview, ScreenRegion,
+    capture_virtual_screen_png, capture_virtual_screen_raw_png, decode_qr_from_cropped_png,
+    decode_qr_from_image_bytes, decode_qr_from_rgba, parse_qr_payloads_to_accounts,
+    ScreenCapturePreview, ScreenRegion,
 };
 use crate::system::clipboard::{default_clipboard_backend, ClipboardBackend, ClipboardManager};
 use crate::system::prefs::{AppPrefs, PrefsStore};
@@ -234,12 +235,10 @@ impl AppState {
     }
 
     /// Checks whether the vault has exceeded its configured idle auto-lock timeout
-    /// and locks it immediately if so. Returns true if it transitioned to locked.
+    /// and locks it atomically under the vault mutex if so. Returns true if it transitioned to locked.
     pub fn check_and_enforce_idle_lock(&self) -> bool {
-        let now_ms = current_unix_ms();
-        let last_ms = self.last_activity_ms.lock().map(|g| *g).unwrap_or(now_ms);
-        let should_lock = {
-            let Ok(vault) = self.vault.lock() else {
+        let locked = {
+            let Ok(mut vault) = self.vault.lock() else {
                 return false;
             };
             let st = vault.status();
@@ -249,16 +248,25 @@ impl AppState {
             {
                 false
             } else {
+                let now_ms = current_unix_ms();
+                let last_ms = self.last_activity_ms.lock().map(|g| *g).unwrap_or(now_ms);
                 let timeout_ms = u64::from(st.settings.auto_lock_minutes) * 60_000;
-                now_ms.saturating_sub(last_ms) >= timeout_ms
+                if now_ms.saturating_sub(last_ms) >= timeout_ms {
+                    let _ = vault.lock();
+                    self.lock_broadcast_pending.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
             }
         };
-        if should_lock {
-            let _ = self.lock_vault();
-            self.lock_broadcast_pending.store(true, Ordering::SeqCst);
-            return true;
+        if locked {
+            if let Ok(mut snip) = self.pending_snip_png.lock() {
+                *snip = None;
+            }
+            let _ = self.clipboard.clear_if_still_sensitive();
         }
-        false
+        locked
     }
 
     pub fn should_lock_on_windows_lock(&self) -> bool {
@@ -287,15 +295,21 @@ impl AppState {
         let password = password.map(Zeroizing::new);
         let status = {
             let mut vault = self.lock_vault_mutex()?;
-            match password.as_deref() {
+            let st = match password.as_deref() {
                 Some(pw) => vault.unlock_with_password(pw).map_err(IpcError::from)?,
                 None => vault.unlock_dpapi().map_err(IpcError::from)?,
+            };
+            if st.unlocked {
+                // Update activity timestamp and clear stale lock broadcast BEFORE releasing `vault`
+                // so the background idle monitor can never race and immediately re-lock.
+                self.touch_activity();
+                self.lock_broadcast_pending.store(false, Ordering::SeqCst);
             }
+            st
         };
         if status.unlocked {
             self.sync_prefs_from_settings(&status.settings);
         }
-        self.touch_activity();
         Ok(status)
     }
 
@@ -623,13 +637,14 @@ impl AppState {
         &self,
     ) -> std::result::Result<(u32, u32, Zeroizing<Vec<u8>>), IpcError> {
         self.require_vault_unlocked()?;
-        let (preview, png_bytes) = capture_virtual_screen_png().map_err(IpcError::from)?;
-        let raw_copy = Zeroizing::new(png_bytes.clone());
+        let (width, height, png_bytes) =
+            capture_virtual_screen_raw_png().map_err(IpcError::from)?;
+        let raw_copy = Zeroizing::new((*png_bytes).clone());
         let mut guard = self.pending_snip_png.lock().map_err(|_| {
             IpcError::from(LiteAuthError::SystemError("Snip state poisoned".into()))
         })?;
-        *guard = Some(Zeroizing::new(png_bytes));
-        Ok((preview.width, preview.height, raw_copy))
+        *guard = Some(png_bytes);
+        Ok((width, height, raw_copy))
     }
 
     pub fn finish_screen_snip(

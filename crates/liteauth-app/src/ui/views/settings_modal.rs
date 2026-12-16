@@ -172,7 +172,7 @@ impl SettingsModal {
         let auth_mode = self.controller.read(cx).status().auth_mode;
         let new_pw = Zeroizing::new(self.new_pw_input.read(cx).text().to_string());
         let confirm_pw = Zeroizing::new(self.confirm_pw_input.read(cx).text().to_string());
-        if new_pw.len() < 6 {
+        if new_pw.chars().count() < 6 {
             self.error = Some("主密码长度至少为 6 位".to_string());
             cx.notify();
             return;
@@ -206,28 +206,32 @@ impl SettingsModal {
                 })
                 .await;
 
+            // Update AppController unconditionally even if SettingsModal was closed while Argon2id ran
+            let err_opt = match res {
+                Ok(status) => {
+                    controller.update(cx, |c, cx| {
+                        c.apply_unlocked_status(status, cx);
+                        c.notify_toast(
+                            if was_mp {
+                                "主密码已更新".to_string()
+                            } else {
+                                "已启用主密码保护".to_string()
+                            },
+                            cx,
+                        );
+                    });
+                    None
+                }
+                Err(err) => Some(err),
+            };
+
             let _ = this.update(cx, |modal, cx| {
                 modal.busy = false;
                 modal.current_pw_input.update(cx, |i, cx| i.clear(cx));
                 modal.new_pw_input.update(cx, |i, cx| i.clear(cx));
                 modal.confirm_pw_input.update(cx, |i, cx| i.clear(cx));
-                match res {
-                    Ok(status) => {
-                        controller.update(cx, |c, cx| {
-                            c.apply_unlocked_status(status, cx);
-                            c.notify_toast(
-                                if was_mp {
-                                    "主密码已更新".to_string()
-                                } else {
-                                    "已启用主密码保护".to_string()
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                    Err(err) => {
-                        modal.error = Some(format_error_message(&err));
-                    }
+                if let Some(err) = err_opt {
+                    modal.error = Some(format_error_message(&err));
                 }
                 cx.notify();
             });
@@ -259,19 +263,22 @@ impl SettingsModal {
                 .spawn(async move { core_state.remove_master_password((*current_pw).clone()) })
                 .await;
 
+            let err_opt = match res {
+                Ok(status) => {
+                    controller.update(cx, |c, cx| {
+                        c.apply_unlocked_status(status, cx);
+                        c.notify_toast("已切回本机设备密钥免密保护".to_string(), cx);
+                    });
+                    None
+                }
+                Err(err) => Some(err),
+            };
+
             let _ = this.update(cx, |modal, cx| {
                 modal.busy = false;
                 modal.current_pw_input.update(cx, |i, cx| i.clear(cx));
-                match res {
-                    Ok(status) => {
-                        controller.update(cx, |c, cx| {
-                            c.apply_unlocked_status(status, cx);
-                            c.notify_toast("已切回本机设备密钥免密保护".to_string(), cx);
-                        });
-                    }
-                    Err(err) => {
-                        modal.error = Some(format_error_message(&err));
-                    }
+                if let Some(err) = err_opt {
+                    modal.error = Some(format_error_message(&err));
                 }
                 cx.notify();
             });
@@ -286,7 +293,7 @@ impl SettingsModal {
         self.error = None;
         let pass = Zeroizing::new(self.backup_pass_input.read(cx).text().to_string());
         let confirm = Zeroizing::new(self.backup_confirm_input.read(cx).text().to_string());
-        if pass.len() < 6 {
+        if pass.chars().count() < 6 {
             self.error = Some("备份口令长度至少为 6 位".to_string());
             cx.notify();
             return;

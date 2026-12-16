@@ -1,3 +1,5 @@
+use zeroize::Zeroizing;
+
 use crate::error::{ErrorCode, IpcError};
 use crate::vault::model::AccountOtpView;
 
@@ -68,7 +70,7 @@ pub fn normalize_secret_preview(raw: &str) -> String {
 /// Immediate client-side validation feedback for Base32 secrets matching backend rules
 /// (distinguishes illegal characters vs length < 16 chars / 80 bits).
 pub fn validate_base32_secret_input(raw: &str) -> Option<&'static str> {
-    let normalized = normalize_secret_preview(raw);
+    let normalized = Zeroizing::new(normalize_secret_preview(raw));
     let unpadded = normalized.trim_end_matches('=');
     if unpadded.is_empty() {
         return Some("请填写有效的 Base32 密钥");

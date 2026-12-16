@@ -68,7 +68,10 @@ pub fn resolve_main_window_bounds(saved: Option<WindowGeometry>, cx: &App) -> Wi
 }
 
 /// Computes bounded `WindowBounds` for the 344×410 quick-search popup near a tray click.
+/// On Windows, `tray-icon` reports physical pixels while GPUI `PlatformDisplay` bounds are logical,
+/// so coordinates are normalized by the active desktop DPI scale factor first.
 pub fn resolve_quick_popup_bounds(anchor: RectI32, cursor: (i32, i32), cx: &App) -> WindowBounds {
+    let (anchor, cursor) = normalize_tray_coords_to_logical(anchor, cursor);
     let displays = cx.displays();
     let target = displays
         .iter()
@@ -206,9 +209,49 @@ pub fn apply_always_on_top(window: &Window, always_on_top: bool) {
 }
 
 #[cfg(windows)]
+fn normalize_tray_coords_to_logical(anchor: RectI32, cursor: (i32, i32)) -> (RectI32, (i32, i32)) {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+
+    let scale = unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            1.0
+        } else {
+            let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+            ReleaseDC(std::ptr::null_mut(), hdc);
+            if dpi > 0 {
+                f64::from(dpi) / 96.0
+            } else {
+                1.0
+            }
+        }
+    };
+
+    if (scale - 1.0).abs() < 0.01 {
+        return (anchor, cursor);
+    }
+    let logical_anchor = RectI32::new(
+        (f64::from(anchor.x) / scale).round() as i32,
+        (f64::from(anchor.y) / scale).round() as i32,
+        (f64::from(anchor.width) / scale).round().max(0.0) as u32,
+        (f64::from(anchor.height) / scale).round().max(0.0) as u32,
+    );
+    let logical_cursor = (
+        (f64::from(cursor.0) / scale).round() as i32,
+        (f64::from(cursor.1) / scale).round() as i32,
+    );
+    (logical_anchor, logical_cursor)
+}
+
+#[cfg(not(windows))]
+fn normalize_tray_coords_to_logical(anchor: RectI32, cursor: (i32, i32)) -> (RectI32, (i32, i32)) {
+    (anchor, cursor)
+}
+
+#[cfg(windows)]
 fn extract_win32_hwnd(window: &Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let handle = window.window_handle().ok()?;
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
         _ => None,

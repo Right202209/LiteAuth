@@ -289,20 +289,32 @@ impl AddAccountModal {
             return;
         }
         let clean_secret = normalize_secret_preview(&raw_secret);
-        let period = self
-            .period_input
-            .read(cx)
-            .text()
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(30);
-        let counter = self
-            .counter_input
-            .read(cx)
-            .text()
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0);
+        let period = if self.otp_type == OtpType::Totp {
+            let p_str = self.period_input.read(cx).text().trim().to_string();
+            match p_str.parse::<u32>() {
+                Ok(p) if (5..=300).contains(&p) => p,
+                _ => {
+                    self.error = Some("周期必须为 5 ~ 300 之间的整数（秒）".to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            30
+        };
+        let counter = if self.otp_type == OtpType::Hotp {
+            let c_str = self.counter_input.read(cx).text().trim().to_string();
+            match c_str.parse::<u64>() {
+                Ok(c) => c,
+                Err(_) => {
+                    self.error = Some("初始计数器必须为非负整数".to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            0
+        };
 
         let input = AddAccountInput {
             issuer: self.issuer_input.read(cx).text().trim().to_string(),
@@ -332,7 +344,7 @@ impl AddAccountModal {
         if self.busy {
             return;
         }
-        let raw = self.uri_input.read(cx).text().trim().to_string();
+        let raw = Zeroizing::new(self.uri_input.read(cx).text().trim().to_string());
         if raw.is_empty() {
             self.error = Some("请粘贴 otpauth:// 或 otpauth-migration:// 链接".to_string());
             cx.notify();
@@ -487,15 +499,18 @@ impl AddAccountModal {
         if self.busy {
             return;
         }
+        self.busy = true;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let picked = pick_backup_file_bytes().await;
             let _ = this.update(cx, |modal, cx| {
+                modal.busy = false;
                 if let Some((name, bytes)) = picked {
                     modal.backup_filename = Some(name);
                     modal.backup_bytes = Some(bytes);
                     modal.error = None;
-                    cx.notify();
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -531,23 +546,28 @@ impl AddAccountModal {
                 .spawn(async move { core_state.import_backup_bytes(&bytes, &passphrase, replace) })
                 .await;
 
+            // Update AppController unconditionally even if AddAccountModal closed during Argon2id
+            let err_opt = match res {
+                Ok(count) => {
+                    controller.update(cx, |c, cx| {
+                        c.sync_vault_state(cx);
+                        c.notify_toast(format!("已从加密备份导入 {count} 条账号"), cx);
+                    });
+                    None
+                }
+                Err(err) => Some(err),
+            };
+
             let _ = this.update(cx, |modal, cx| {
                 modal.busy = false;
                 pass_input.update(cx, |i, cx| i.clear(cx));
-                match res {
-                    Ok(count) => {
-                        controller.update(cx, |c, cx| {
-                            c.sync_vault_state(cx);
-                            c.notify_toast(format!("已从加密备份导入 {count} 条账号"), cx);
-                        });
-                        modal.clear_sensitive(cx);
-                        cx.emit(AddModalClosed);
-                    }
-                    Err(err) => {
-                        modal.error = Some(format_error_message(&err));
-                    }
+                if let Some(err) = err_opt {
+                    modal.error = Some(format_error_message(&err));
+                    cx.notify();
+                } else {
+                    modal.clear_sensitive(cx);
+                    cx.emit(AddModalClosed);
                 }
-                cx.notify();
             });
         })
         .detach();

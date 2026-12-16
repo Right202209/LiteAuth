@@ -144,16 +144,19 @@ impl MainWindow {
         subs.push(cx.subscribe_in(
             &search_input,
             window,
-            |this, _, ev: &TextInputEvent, _window, cx| {
-                if matches!(ev, TextInputEvent::Change) {
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Change => {
                     this.selected_id = None;
                     cx.notify();
+                }
+                TextInputEvent::Submit => {
+                    this.on_activate_selected(&ActivateSelected, window, cx);
                 }
             },
         ));
 
-        Self {
-            controller,
+        let mut win = Self {
+            controller: controller.clone(),
             focus_handle,
             active_view: AppView::Authenticator,
             view_menu_open: false,
@@ -173,7 +176,14 @@ impl MainWindow {
             toast_message: None,
             toast_task: None,
             _subs: subs,
+        };
+
+        // Consume any pending QuickPopup footer action queued while MainWindow was opening
+        if let Some(pending) = controller.update(cx, |c, _| c.take_pending_main_action()) {
+            win.handle_main_action(pending, window, cx);
         }
+
+        win
     }
 
     pub fn active_view(&self) -> AppView {
@@ -319,38 +329,56 @@ impl MainWindow {
                 .await;
 
             let _ = cx.update_window(window_handle, |_, window, cx| {
-                let _ = this.update(cx, |win, cx| match captured {
-                    Ok((w, h, png)) => {
-                        let overlay =
-                            cx.new(|_| ScreenSnipOverlay::new(win.controller.clone(), w, h, &png));
-                        let sub = cx.subscribe_in(
-                            &overlay,
-                            window,
-                            |this, _, ev: &ScreenSnipEvent, window, cx| match ev {
-                                ScreenSnipEvent::Decoded(previews) => {
-                                    this.snip_overlay = None;
-                                    let mode = if previews.len() > 1 {
-                                        AddMode::Batch
-                                    } else {
-                                        AddMode::Manual
-                                    };
-                                    this.open_add_modal(mode, previews.clone(), window, cx);
-                                }
-                                ScreenSnipEvent::Cancelled => {
-                                    this.snip_overlay = None;
-                                    this.focus_handle.focus(window, cx);
-                                    cx.notify();
-                                }
-                            },
-                        );
-                        win.snip_overlay = Some((overlay, sub));
-                        cx.notify();
+                let _ = this.update(cx, |win, cx| {
+                    if !win.controller.read(cx).status().unlocked {
+                        let _ = win.controller.read(cx).core_state().cancel_screen_snip();
+                        return;
                     }
-                    Err(_) => {
-                        win.show_toast(
-                            "当前平台不支持直接截屏，请截图后按 Ctrl+V 或选择图片扫码".to_string(),
-                            cx,
-                        );
+                    match captured {
+                        Ok((w, h, png)) => {
+                            let core_state = win.controller.read(cx).core_state();
+                            let overlay = cx.new(|_| {
+                                ScreenSnipOverlay::new(
+                                    win.controller.clone(),
+                                    core_state,
+                                    w,
+                                    h,
+                                    &png,
+                                )
+                            });
+                            let sub = cx.subscribe_in(
+                                &overlay,
+                                window,
+                                |this, _, ev: &ScreenSnipEvent, window, cx| match ev {
+                                    ScreenSnipEvent::Decoded(previews) => {
+                                        this.snip_overlay = None;
+                                        if !this.controller.read(cx).status().unlocked {
+                                            return;
+                                        }
+                                        let mode = if previews.len() > 1 {
+                                            AddMode::Batch
+                                        } else {
+                                            AddMode::Manual
+                                        };
+                                        this.open_add_modal(mode, previews.clone(), window, cx);
+                                    }
+                                    ScreenSnipEvent::Cancelled => {
+                                        this.snip_overlay = None;
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    }
+                                },
+                            );
+                            win.snip_overlay = Some((overlay, sub));
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            win.show_toast(
+                                "当前平台不支持直接截屏，请截图后按 Ctrl+V 或选择图片扫码"
+                                    .to_string(),
+                                cx,
+                            );
+                        }
                     }
                 });
             });
@@ -407,6 +435,9 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = self
+            .controller
+            .update(cx, |c, _| c.take_pending_main_action());
         if !self.controller.read(cx).status().unlocked {
             return;
         }
@@ -422,7 +453,10 @@ impl MainWindow {
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.controller.read(cx).status().unlocked || self.active_view != AppView::Authenticator
+        if !self.controller.read(cx).status().unlocked
+            || self.active_view != AppView::Authenticator
+            || self.modal.is_some()
+            || self.snip_overlay.is_some()
         {
             return;
         }
@@ -433,7 +467,10 @@ impl MainWindow {
     }
 
     fn on_new_account(&mut self, _: &NewAccount, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.controller.read(cx).status().unlocked {
+        if !self.controller.read(cx).status().unlocked
+            || self.modal.is_some()
+            || self.snip_overlay.is_some()
+        {
             return;
         }
         self.fab_open = false;
@@ -456,6 +493,7 @@ impl MainWindow {
         if !self.controller.read(cx).status().unlocked
             || self.active_view != AppView::Authenticator
             || self.modal.is_some()
+            || self.snip_overlay.is_some()
         {
             return;
         }
@@ -467,17 +505,22 @@ impl MainWindow {
                 .spawn(async move { core_state.decode_qr_from_clipboard() })
                 .await;
             let _ = cx.update_window(window_handle, |_, window, cx| {
-                let _ = this.update(cx, |win, cx| match res {
-                    Ok(previews) if !previews.is_empty() => {
-                        let mode = if previews.len() > 1 {
-                            AddMode::Batch
-                        } else {
-                            AddMode::Manual
-                        };
-                        win.open_add_modal(mode, previews, window, cx);
+                let _ = this.update(cx, |win, cx| {
+                    if !win.controller.read(cx).status().unlocked {
+                        return;
                     }
-                    Ok(_) => win.show_toast("剪贴板图片中未找到有效二维码".to_string(), cx),
-                    Err(err) => win.show_toast(format_error_message(&err), cx),
+                    match res {
+                        Ok(previews) if !previews.is_empty() => {
+                            let mode = if previews.len() > 1 {
+                                AddMode::Batch
+                            } else {
+                                AddMode::Manual
+                            };
+                            win.open_add_modal(mode, previews, window, cx);
+                        }
+                        Ok(_) => win.show_toast("剪贴板图片中未找到有效二维码".to_string(), cx),
+                        Err(err) => win.show_toast(format_error_message(&err), cx),
+                    }
                 });
             });
         })
@@ -646,6 +689,7 @@ impl MainWindow {
     fn render_context_menu(
         &self,
         menu: &ContextMenuState,
+        viewport: gpui::Size<Pixels>,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -655,8 +699,10 @@ impl MainWindow {
         let account_del = menu.account.clone();
         let pinned = menu.account.pinned;
 
-        let x = f32::from(menu.position.x).clamp(12.0, 180.0);
-        let y = f32::from(menu.position.y).clamp(56.0, 460.0);
+        let max_x = (f32::from(viewport.width) - 196.0).max(12.0);
+        let max_y = (f32::from(viewport.height) - 180.0).max(56.0);
+        let x = f32::from(menu.position.x).clamp(12.0, max_x);
+        let y = f32::from(menu.position.y).clamp(56.0, max_y);
 
         div()
             .id("account-context-menu")
@@ -1118,7 +1164,7 @@ impl Render for MainWindow {
                 },
             )
             .when_some(self.context_menu.clone(), |this, menu| {
-                this.child(self.render_context_menu(&menu, palette, cx))
+                this.child(self.render_context_menu(&menu, window.viewport_size(), palette, cx))
             })
             .when_some(modal_overlay, |this, el| this.child(el))
             .when_some(self.snip_overlay.as_ref(), |this, (overlay, _)| {

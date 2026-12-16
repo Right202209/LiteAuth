@@ -8,7 +8,7 @@ use gpui::{
     TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use unicode_segmentation::UnicodeSegmentation;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::actions::{
     InputBackspace, InputCopy, InputCut, InputDelete, InputEnd, InputHome, InputLeft, InputPaste,
@@ -101,6 +101,7 @@ impl TextInput {
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.last_layout = None;
         self.scroll_offset_x = px(0.0);
         cx.notify();
     }
@@ -113,6 +114,7 @@ impl TextInput {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.last_layout = None;
         self.scroll_offset_x = px(0.0);
         cx.emit(TextInputEvent::Change);
         cx.notify();
@@ -250,19 +252,23 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let a = self.offset_from_utf16(range_utf16.start);
+        let b = self.offset_from_utf16(range_utf16.end);
+        a.min(b)..a.max(b)
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         let clamped = self.clamp_to_char_boundary(offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.marked_range = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         let clamped = self.clamp_to_char_boundary(offset);
+        self.marked_range = None;
         if self.selection_reversed {
             self.selected_range.start = clamped;
         } else {
@@ -360,7 +366,7 @@ impl TextInput {
     }
 
     fn on_copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.options.masked && !self.selected_range.is_empty() {
+        if !self.options.masked && !self.options.sensitive && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -369,22 +375,27 @@ impl TextInput {
 
     fn on_cut(&mut self, _: &InputCut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            if !self.options.masked {
+            if !self.options.masked && !self.options.sensitive {
                 cx.write_to_clipboard(ClipboardItem::new_string(
                     self.content[self.selected_range.clone()].to_string(),
                 ));
             }
+            self.marked_range = None;
             self.replace_text_in_range(None, "", window, cx);
         }
     }
 
     fn on_paste(&mut self, _: &InputPaste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let inserted = if self.options.multiline {
-                text
+        if let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(Zeroizing::new)
+        {
+            let inserted = Zeroizing::new(if self.options.multiline {
+                (*text).clone()
             } else {
                 text.replace(['\r', '\n'], " ")
-            };
+            });
             self.replace_text_in_range(None, &inserted, window, cx);
         }
     }
@@ -426,7 +437,11 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            } else {
+                self.is_selecting = false;
+            }
         }
     }
 }
@@ -441,6 +456,11 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
+        if self.options.masked {
+            // Never expose plaintext passwords/passphrases to OS IME or accessibility queries
+            let char_len = self.content[range].chars().count();
+            return Some("•".repeat(char_len));
+        }
         Some(self.content[range].to_string())
     }
 
@@ -503,11 +523,11 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let sanitized = if self.options.multiline {
+        let sanitized = Zeroizing::new(if self.options.multiline {
             new_text.to_string()
         } else {
             new_text.replace(['\r', '\n'], "")
-        };
+        });
 
         if let Some(limit) = self.options.max_chars {
             let removed_chars = self.content[range.clone()].chars().count();
@@ -550,22 +570,37 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let mut next = String::with_capacity(self.content.len() + new_text.len());
+        let sanitized = Zeroizing::new(if self.options.multiline {
+            new_text.to_string()
+        } else {
+            new_text.replace(['\r', '\n'], "")
+        });
+
+        if let Some(limit) = self.options.max_chars {
+            let removed_chars = self.content[range.clone()].chars().count();
+            let current_chars = self.content.chars().count();
+            let added_chars = sanitized.chars().count();
+            if current_chars - removed_chars + added_chars > limit {
+                return;
+            }
+        }
+
+        let mut next = String::with_capacity(self.content.len() + sanitized.len());
         next.push_str(&self.content[..range.start]);
-        next.push_str(new_text);
+        next.push_str(&sanitized);
         next.push_str(&self.content[range.end..]);
         if self.options.sensitive {
             self.content.zeroize();
         }
         self.content = next;
 
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
+        if !sanitized.is_empty() {
+            self.marked_range = Some(range.start..range.start + sanitized.len());
         } else {
             self.marked_range = None;
         }
         let insertion_start_utf16 = self.offset_to_utf16(range.start);
-        let inserted_len_utf16 = new_text.encode_utf16().count();
+        let inserted_len_utf16 = sanitized.encode_utf16().count();
         self.selected_range = new_selected_range_utf16
             .map(|sel| {
                 self.range_from_utf16(
@@ -573,7 +608,7 @@ impl EntityInputHandler for TextInput {
                         ..insertion_start_utf16 + sel.end.min(inserted_len_utf16)),
                 )
             })
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+            .unwrap_or_else(|| range.start + sanitized.len()..range.start + sanitized.len());
         self.selection_reversed = false;
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(TextInputEvent::Change);
@@ -891,6 +926,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::on_submit))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move));
 
         if self.options.monospace {
@@ -970,6 +1006,14 @@ mod tests {
                 ti.on_copy(&InputCopy, window, cx);
                 // Masked inputs must never copy plaintext secret to clipboard
                 assert!(cx.read_from_clipboard().is_none());
+                // EntityInputHandler::text_for_range must never leak plaintext for masked inputs
+                let mut adjusted = None;
+                let ime_text = ti.text_for_range(0..6, &mut adjusted, window, cx);
+                assert_eq!(ime_text.as_deref(), Some("••••••"));
+                // Reversed UTF-16 range must normalize safely without panicking
+                let rev_range = Range { start: 4, end: 1 };
+                let reversed = ti.text_for_range(rev_range, &mut adjusted, window, cx);
+                assert_eq!(reversed.as_deref(), Some("•••"));
             });
         });
     }

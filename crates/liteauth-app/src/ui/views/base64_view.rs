@@ -24,7 +24,9 @@ pub struct Base64DecoderView {
     input: Entity<TextInput>,
     output_format: Base64OutputFormat,
     pretty_json: bool,
+    input_char_count: usize,
     decode_result: Base64DecodeResult,
+    cached_pretty_json: Option<String>,
     utf8_preview_limit: usize,
     hex_preview_limit: usize,
     decoding_async: bool,
@@ -40,7 +42,12 @@ impl Base64DecoderView {
         cx: &mut Context<Self>,
     ) -> Self {
         let session = controller.read(cx).base64_session().clone();
+        let initial_char_count = session.raw_input.chars().count();
         let initial_result = decode_base64(&session.raw_input);
+        let initial_pretty = match &initial_result {
+            Base64DecodeResult::Ok(ok) => try_format_json(&ok.text),
+            _ => None,
+        };
 
         let initial_raw = session.raw_input.clone();
         let input = cx.new(|cx| {
@@ -76,7 +83,9 @@ impl Base64DecoderView {
             input,
             output_format: session.output_format,
             pretty_json: session.pretty_json,
+            input_char_count: initial_char_count,
             decode_result: initial_result,
+            cached_pretty_json: initial_pretty,
             utf8_preview_limit: UTF8_PREVIEW_CHUNK_CHARS,
             hex_preview_limit: HEX_PREVIEW_CHUNK_BYTES,
             decoding_async: false,
@@ -86,14 +95,27 @@ impl Base64DecoderView {
     }
 
     pub fn sync_from_controller_session(&mut self, cx: &mut Context<Self>) {
+        // Cancel any in-flight async decode so stale plaintext can never repopulate after lock
+        self.decode_task = None;
+        self.decoding_async = false;
         let session = self.controller.read(cx).base64_session().clone();
         if self.input.read(cx).text() != session.raw_input {
             self.input
                 .update(cx, |ti, cx| ti.set_text(session.raw_input.clone(), cx));
-            self.decode_result = decode_base64(&session.raw_input);
+            self.input_char_count = session.raw_input.chars().count();
+            let res = decode_base64(&session.raw_input);
+            self.set_decode_result(res);
         }
         self.output_format = session.output_format;
         self.pretty_json = session.pretty_json;
+    }
+
+    fn set_decode_result(&mut self, res: Base64DecodeResult) {
+        self.cached_pretty_json = match &res {
+            Base64DecodeResult::Ok(ok) => try_format_json(&ok.text),
+            _ => None,
+        };
+        self.decode_result = res;
     }
 
     pub fn decode_result(&self) -> &Base64DecodeResult {
@@ -139,12 +161,14 @@ impl Base64DecoderView {
         let raw = self.input.read(cx).text().to_string();
         let outcome = sanitize_base64_input(&raw);
         if outcome.rejected_oversized {
-            self.decode_result =
-                Base64DecodeResult::Error(liteauth_core::base64::Base64DecodeError {
+            self.input_char_count = outcome.original_length;
+            self.set_decode_result(Base64DecodeResult::Error(
+                liteauth_core::base64::Base64DecodeError {
                     message: "输入内容超过 1 MB 上限，请分段解码".to_string(),
                     error_index: None,
                     error_char: None,
-                });
+                },
+            ));
             cx.notify();
             return;
         }
@@ -158,6 +182,7 @@ impl Base64DecoderView {
         } else {
             raw
         };
+        self.input_char_count = value.chars().count();
         self.utf8_preview_limit = UTF8_PREVIEW_CHUNK_CHARS;
         self.hex_preview_limit = HEX_PREVIEW_CHUNK_BYTES;
         self.persist_session(value.clone(), cx);
@@ -165,10 +190,11 @@ impl Base64DecoderView {
     }
 
     fn schedule_decode(&mut self, value: String, cx: &mut Context<Self>) {
+        self.input_char_count = value.chars().count();
         if value.len() <= DEBOUNCE_THRESHOLD_BYTES {
             self.decode_task = None;
             self.decoding_async = false;
-            self.decode_result = decode_base64(&value);
+            self.set_decode_result(decode_base64(&value));
             cx.notify();
             return;
         }
@@ -181,11 +207,23 @@ impl Base64DecoderView {
                 .await;
             let result = cx
                 .background_executor()
-                .spawn(async move { decode_base64(&value) })
+                .spawn(async move {
+                    let decoded = decode_base64(&value);
+                    let pretty = match &decoded {
+                        Base64DecodeResult::Ok(ok) => try_format_json(&ok.text),
+                        _ => None,
+                    };
+                    (decoded, pretty)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                if !view.controller.read(cx).status().unlocked {
+                    view.decoding_async = false;
+                    return;
+                }
                 view.decoding_async = false;
-                view.decode_result = result;
+                view.decode_result = result.0;
+                view.cached_pretty_json = result.1;
                 cx.notify();
             });
         }));
@@ -213,8 +251,9 @@ impl Base64DecoderView {
     fn clear_input(&mut self, cx: &mut Context<Self>) {
         self.decode_task = None;
         self.decoding_async = false;
+        self.input_char_count = 0;
         self.input.update(cx, |ti, cx| ti.clear(cx));
-        self.decode_result = Base64DecodeResult::Empty;
+        self.set_decode_result(Base64DecodeResult::Empty);
         self.persist_session(String::new(), cx);
         cx.notify();
     }
@@ -255,9 +294,10 @@ impl Render for Base64DecoderView {
         let palette = ThemePalette::resolve(theme_mode, window.appearance());
         self.input.update(cx, |ti, _| ti.set_palette(palette));
 
-        let char_count = self.input.read(cx).text().chars().count();
+        let char_count = self.input_char_count;
         let near_limit = char_count >= (MAX_BASE64_INPUT_CHARS * 4) / 5;
 
+        let has_pretty_json = self.cached_pretty_json.is_some();
         let ok_meta = match &self.decode_result {
             Base64DecodeResult::Ok(ok) => Some((
                 ok.is_url_safe,
@@ -266,7 +306,7 @@ impl Render for Base64DecoderView {
                 ok.byte_length,
                 ok.has_binary_bytes,
                 ok.has_invalid_utf8,
-                try_format_json(&ok.text).is_some(),
+                has_pretty_json,
             )),
             _ => None,
         };
@@ -503,19 +543,16 @@ impl Base64DecoderView {
                         )
                     }
                     Base64OutputFormat::Utf8 => {
-                        let full = if self.pretty_json {
-                            try_format_json(&ok.text).unwrap_or_else(|| ok.text.clone())
+                        let full_ref: &str = if self.pretty_json {
+                            self.cached_pretty_json.as_deref().unwrap_or(&ok.text)
                         } else {
-                            ok.text.clone()
+                            &ok.text
                         };
-                        let total_chars = full.chars().count();
-                        if total_chars > self.utf8_preview_limit {
-                            let sliced: String =
-                                full.chars().take(self.utf8_preview_limit).collect();
-                            (sliced, true)
-                        } else {
-                            (full, false)
-                        }
+                        let mut chars = full_ref.chars();
+                        let preview_str: String =
+                            chars.by_ref().take(self.utf8_preview_limit).collect();
+                        let truncated = chars.next().is_some();
+                        (preview_str, truncated)
                     }
                 };
 

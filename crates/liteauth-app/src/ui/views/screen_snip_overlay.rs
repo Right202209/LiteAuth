@@ -22,6 +22,7 @@ pub enum ScreenSnipEvent {
 /// maps display coordinates into physical image coordinates, and decodes any QR codes inside.
 pub struct ScreenSnipOverlay {
     controller: Entity<AppController>,
+    core_state: Arc<liteauth_core::state::AppState>,
     image_width: u32,
     image_height: u32,
     render_image: Option<Arc<RenderImage>>,
@@ -32,6 +33,13 @@ pub struct ScreenSnipOverlay {
     error: Option<String>,
 }
 
+impl Drop for ScreenSnipOverlay {
+    fn drop(&mut self) {
+        self.render_image = None;
+        let _ = self.core_state.cancel_screen_snip();
+    }
+}
+
 use gpui::Entity;
 
 impl EventEmitter<ScreenSnipEvent> for ScreenSnipOverlay {}
@@ -39,6 +47,7 @@ impl EventEmitter<ScreenSnipEvent> for ScreenSnipOverlay {}
 impl ScreenSnipOverlay {
     pub fn new(
         controller: Entity<AppController>,
+        core_state: Arc<liteauth_core::state::AppState>,
         width: u32,
         height: u32,
         png_bytes: &[u8],
@@ -46,6 +55,7 @@ impl ScreenSnipOverlay {
         let render_image = decode_render_image(png_bytes);
         Self {
             controller,
+            core_state,
             image_width: width,
             image_height: height,
             render_image,
@@ -59,7 +69,7 @@ impl ScreenSnipOverlay {
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.render_image = None;
-        let _ = self.controller.read(cx).core_state().cancel_screen_snip();
+        let _ = self.core_state.cancel_screen_snip();
         cx.emit(ScreenSnipEvent::Cancelled);
     }
 

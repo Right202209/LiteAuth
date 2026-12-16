@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    px, size, App, AppContext, Entity, TitlebarOptions, WindowHandle, WindowKind, WindowOptions,
+    px, size, App, AppContext, Entity, TitlebarOptions, WindowHandle, WindowId, WindowKind,
+    WindowOptions,
 };
 use liteauth_app::actions;
 use liteauth_app::app_controller::{AppController, AppEvent, GlobalAppController};
@@ -27,7 +28,12 @@ const BLUR_TOGGLE_DEBOUNCE_MS: u64 = 250;
 
 struct WindowCoordinator {
     main_window: Option<WindowHandle<MainWindow>>,
+    main_window_id: Option<WindowId>,
+    opening_main: bool,
     quick_popup: Option<WindowHandle<QuickPopupWindow>>,
+    quick_popup_id: Option<WindowId>,
+    opening_popup: bool,
+    cancel_opening_popup: bool,
     hotkey_controller: GlobalHotkeyController,
     quitting: bool,
 }
@@ -58,12 +64,17 @@ fn main() {
 
             let coordinator = Rc::new(RefCell::new(WindowCoordinator {
                 main_window: None,
+                main_window_id: None,
+                opening_main: false,
                 quick_popup: None,
+                quick_popup_id: None,
+                opening_popup: false,
+                cancel_opening_popup: false,
                 hotkey_controller,
                 quitting: false,
             }));
 
-            // Subscribe to AppController events (settings, always-on-top, popup actions, quit)
+            // Subscribe to AppController events (always drop RefCell borrows before window updates!)
             {
                 let coord = Rc::clone(&coordinator);
                 let ctrl = controller.clone();
@@ -74,11 +85,12 @@ fn main() {
                         AppEvent::SettingsChanged(settings) => {
                             let portable = ctrl.read(cx).status().portable_mode;
                             sync_autostart(settings.autostart, portable);
-                            coord
-                                .borrow_mut()
-                                .hotkey_controller
-                                .update_hotkey(&settings.global_hotkey);
-                            if let Some(handle) = coord.borrow().main_window {
+                            let (main_handle, popup_handle) = {
+                                let mut c = coord.borrow_mut();
+                                c.hotkey_controller.update_hotkey(&settings.global_hotkey);
+                                (c.main_window, c.quick_popup)
+                            };
+                            if let Some(handle) = main_handle {
                                 let anti_cap = settings.anti_screen_capture;
                                 let aot = settings.always_on_top;
                                 let _ = handle.update(cx, |_, window, _| {
@@ -86,7 +98,7 @@ fn main() {
                                     apply_always_on_top(window, aot);
                                 });
                             }
-                            if let Some(handle) = coord.borrow().quick_popup {
+                            if let Some(handle) = popup_handle {
                                 let anti_cap = settings.anti_screen_capture;
                                 let _ = handle.update(cx, |_, window, _| {
                                     apply_display_affinity(window, anti_cap);
@@ -94,7 +106,8 @@ fn main() {
                             }
                         }
                         AppEvent::AlwaysOnTopChanged(enabled) => {
-                            if let Some(handle) = coord.borrow().main_window {
+                            let main_handle = coord.borrow().main_window;
+                            if let Some(handle) = main_handle {
                                 let enabled = *enabled;
                                 let _ = handle.update(cx, |_, window, _| {
                                     apply_always_on_top(window, enabled);
@@ -130,7 +143,15 @@ fn main() {
                         cx.update(move |cx| match cmd {
                             DesktopCommand::ToggleMainWindow => {
                                 close_quick_popup(&coord, &ctrl, cx);
-                                if let Some(handle) = coord.borrow_mut().main_window.take() {
+                                let existing = {
+                                    let mut c = coord.borrow_mut();
+                                    let h = c.main_window.take();
+                                    if h.is_some() {
+                                        c.main_window_id = None;
+                                    }
+                                    h
+                                };
+                                if let Some(handle) = existing {
                                     let _ = handle.update(cx, |_, window, cx| {
                                         if let Some(geo) = capture_window_geometry(window, cx) {
                                             state_cmd.save_main_window_geometry(geo);
@@ -158,16 +179,32 @@ fn main() {
                 .detach();
             }
 
-            // Keep app alive in tray when all windows close if `close_to_tray` is enabled
+            // Reconcile OS-closed windows (e.g. Alt+F4 or WM close) so handles & clock stay accurate
             {
                 let coord = Rc::clone(&coordinator);
-                let state_close = Arc::clone(&app_state);
-                cx.on_window_closed(move |cx, _window_id| {
-                    if coord.borrow().quitting {
-                        return;
+                let ctrl = controller.clone();
+                cx.on_window_closed(move |cx, window_id| {
+                    let (cleared_main, cleared_popup) = {
+                        let mut c = coord.borrow_mut();
+                        let mut cm = false;
+                        let mut cp = false;
+                        if c.main_window_id == Some(window_id) {
+                            c.main_window = None;
+                            c.main_window_id = None;
+                            cm = true;
+                        }
+                        if c.quick_popup_id == Some(window_id) {
+                            c.quick_popup = None;
+                            c.quick_popup_id = None;
+                            cp = true;
+                        }
+                        (cm, cp)
+                    };
+                    if cleared_main {
+                        ctrl.update(cx, |c, cx| c.set_main_visible(false, cx));
                     }
-                    if cx.windows().is_empty() && !state_close.get_prefs().close_to_tray {
-                        quit_cleanly(&coord, &state_close, cx);
+                    if cleared_popup {
+                        ctrl.update(cx, |c, cx| c.set_popup_visible(false, cx));
                     }
                 })
                 .detach();
@@ -187,7 +224,16 @@ fn open_or_focus_main_window(
     app_state: &Arc<AppState>,
     cx: &mut App,
 ) {
-    if let Some(handle) = coord.borrow().main_window {
+    // Enforce idle lock BEFORE creating or activating MainWindow so stale accounts never flash
+    if app_state.check_and_enforce_idle_lock() || app_state.take_pending_lock_broadcast() {
+        controller.update(cx, |c, cx| c.sync_vault_state(cx));
+    }
+
+    let (existing_handle, already_opening) = {
+        let c = coord.borrow();
+        (c.main_window, c.opening_main)
+    };
+    if let Some(handle) = existing_handle {
         let activated = handle
             .update(cx, |_, window, _| {
                 window.activate_window();
@@ -197,9 +243,15 @@ fn open_or_focus_main_window(
             controller.update(cx, |c, cx| c.set_main_visible(true, cx));
             return;
         }
-        coord.borrow_mut().main_window = None;
+        let mut c = coord.borrow_mut();
+        c.main_window = None;
+        c.main_window_id = None;
+    }
+    if already_opening {
+        return;
     }
 
+    coord.borrow_mut().opening_main = true;
     let saved_geo = app_state.get_prefs().main_window;
     let bounds = resolve_main_window_bounds(saved_geo, cx);
     let settings = controller.read(cx).settings().clone();
@@ -235,7 +287,11 @@ fn open_or_focus_main_window(
             } else {
                 state_bounds.flush_prefs();
             }
-            coord_close.borrow_mut().main_window = None;
+            {
+                let mut c = coord_close.borrow_mut();
+                c.main_window = None;
+                c.main_window_id = None;
+            }
             ctrl_close.update(cx, |c, cx| c.set_main_visible(false, cx));
             if !state_bounds.get_prefs().close_to_tray {
                 quit_cleanly(&coord_close, &state_bounds, cx);
@@ -249,13 +305,20 @@ fn open_or_focus_main_window(
     let coord_opened = Rc::clone(coord);
     let ctrl_opened = controller.clone();
     cx.spawn(async move |cx| {
-        if let Ok(handle) = open_task.await {
-            cx.update(move |cx| {
-                coord_opened.borrow_mut().main_window = Some(handle);
+        let opened = open_task.await;
+        cx.update(move |cx| {
+            coord_opened.borrow_mut().opening_main = false;
+            if let Ok(handle) = opened {
+                let win_id = handle.window_id();
+                {
+                    let mut c = coord_opened.borrow_mut();
+                    c.main_window = Some(handle);
+                    c.main_window_id = Some(win_id);
+                }
                 ctrl_opened.update(cx, |c, cx| c.set_main_visible(true, cx));
                 cx.activate(true);
-            });
-        }
+            }
+        });
     })
     .detach();
 }
@@ -265,7 +328,15 @@ fn close_quick_popup(
     controller: &Entity<AppController>,
     cx: &mut App,
 ) {
-    if let Some(handle) = coord.borrow_mut().quick_popup.take() {
+    let existing = {
+        let mut c = coord.borrow_mut();
+        if c.opening_popup {
+            c.cancel_opening_popup = true;
+        }
+        c.quick_popup_id = None;
+        c.quick_popup.take()
+    };
+    if let Some(handle) = existing {
         let _ = handle.update(cx, |popup, window, cx| {
             popup.reset_sensitive_state(cx);
             window.remove_window();
@@ -282,7 +353,11 @@ fn toggle_quick_popup(
     cursor: (i32, i32),
     cx: &mut App,
 ) {
-    if coord.borrow().quick_popup.is_some() {
+    let (has_popup, is_opening) = {
+        let c = coord.borrow();
+        (c.quick_popup.is_some(), c.opening_popup)
+    };
+    if has_popup || is_opening {
         close_quick_popup(coord, controller, cx);
         return;
     }
@@ -294,6 +369,12 @@ fn toggle_quick_popup(
     // Enforce idle lock BEFORE rendering popup so stale unlocked accounts never flash
     if app_state.check_and_enforce_idle_lock() || app_state.take_pending_lock_broadcast() {
         controller.update(cx, |c, cx| c.sync_vault_state(cx));
+    }
+
+    {
+        let mut c = coord.borrow_mut();
+        c.opening_popup = true;
+        c.cancel_opening_popup = false;
     }
 
     let bounds = resolve_quick_popup_bounds(anchor, cursor, cx);
@@ -321,29 +402,52 @@ fn toggle_quick_popup(
     let coord_opened = Rc::clone(coord);
     let ctrl_opened = controller.clone();
     cx.spawn(async move |cx| {
-        if let Ok(handle) = open_task.await {
-            cx.update(move |cx| {
-                coord_opened.borrow_mut().quick_popup = Some(handle);
+        let opened = open_task.await;
+        cx.update(move |cx| {
+            let cancelled = {
+                let mut c = coord_opened.borrow_mut();
+                c.opening_popup = false;
+                let was_cancelled = c.cancel_opening_popup;
+                c.cancel_opening_popup = false;
+                was_cancelled
+            };
+            if let Ok(handle) = opened {
+                if cancelled {
+                    let _ = handle.update(cx, |popup, window, cx| {
+                        popup.reset_sensitive_state(cx);
+                        window.remove_window();
+                    });
+                    return;
+                }
+                let win_id = handle.window_id();
+                {
+                    let mut c = coord_opened.borrow_mut();
+                    c.quick_popup = Some(handle);
+                    c.quick_popup_id = Some(win_id);
+                }
                 ctrl_opened.update(cx, |c, cx| c.set_popup_visible(true, cx));
                 cx.activate(true);
-            });
-        }
+            }
+        });
     })
     .detach();
 }
 
 fn quit_cleanly(coord: &Rc<RefCell<WindowCoordinator>>, app_state: &Arc<AppState>, cx: &mut App) {
-    {
+    let main_handle = {
         let mut c = coord.borrow_mut();
         c.quitting = true;
-        if let Some(handle) = c.main_window.take() {
-            let _ = handle.update(cx, |_, window, cx| {
-                if let Some(geo) = capture_window_geometry(window, cx) {
-                    app_state.save_main_window_geometry(geo);
-                }
-            });
-        }
+        c.main_window_id = None;
+        c.quick_popup_id = None;
         c.quick_popup = None;
+        c.main_window.take()
+    };
+    if let Some(handle) = main_handle {
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(geo) = capture_window_geometry(window, cx) {
+                app_state.save_main_window_geometry(geo);
+            }
+        });
     }
     app_state.flush_prefs();
     let _ = app_state.lock_vault();

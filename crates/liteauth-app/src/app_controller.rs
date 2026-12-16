@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, Context, Entity, EventEmitter, Global, Task};
-use liteauth_core::error::IpcError;
+use liteauth_core::error::{ErrorCode, IpcError};
 use liteauth_core::format::{compute_totp_countdown, format_error_message};
 use liteauth_core::otp::OtpType;
 use liteauth_core::state::{AppState, CopyOtpResult};
@@ -12,6 +12,7 @@ use liteauth_core::vault::model::{
     VaultSettings, VaultStatus,
 };
 use liteauth_core::vault::service::current_unix_ms;
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppView {
@@ -32,6 +33,12 @@ pub struct Base64SessionState {
     pub raw_input: String,
     pub output_format: Base64OutputFormat,
     pub pretty_json: bool,
+}
+
+impl Drop for Base64SessionState {
+    fn drop(&mut self) {
+        self.raw_input.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +77,7 @@ pub struct AppController {
     main_on_auth_view: bool,
     popup_visible: bool,
     base64_session: Base64SessionState,
+    pending_main_action: Option<MainWindowAction>,
     clock_task: Option<Task<()>>,
     monitor_task: Option<Task<()>>,
 }
@@ -105,6 +113,7 @@ impl AppController {
             main_on_auth_view: true,
             popup_visible: false,
             base64_session: Base64SessionState::default(),
+            pending_main_action: None,
             clock_task: None,
             monitor_task: None,
         };
@@ -143,6 +152,10 @@ impl AppController {
 
     pub fn set_base64_session(&mut self, session: Base64SessionState) {
         self.base64_session = session;
+    }
+
+    pub fn take_pending_main_action(&mut self) -> Option<MainWindowAction> {
+        self.pending_main_action.take()
     }
 
     pub fn set_main_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -194,6 +207,7 @@ impl AppController {
                     self.accounts = self.state.list_accounts().unwrap_or_default();
                 } else {
                     self.clear_sensitive_view_state();
+                    let _ = self.state.take_pending_lock_broadcast();
                     if was_unlocked {
                         cx.emit(AppEvent::VaultLocked);
                     }
@@ -219,7 +233,7 @@ impl AppController {
                 cx.emit(AppEvent::VaultUpdated);
                 cx.notify();
             }
-            Err(err) if err.code == liteauth_core::error::ErrorCode::VaultLocked => {
+            Err(err) if err.code == ErrorCode::VaultLocked => {
                 self.handle_locked_transition(cx);
             }
             Err(err) => {
@@ -232,6 +246,7 @@ impl AppController {
         self.status = status;
         self.now_ms = current_unix_ms();
         if self.status.unlocked {
+            let _ = self.state.take_pending_lock_broadcast();
             self.accounts = self.state.list_accounts().unwrap_or_default();
             self.sync_clock_task(cx);
             cx.emit(AppEvent::SettingsChanged(self.status.settings.clone()));
@@ -245,6 +260,7 @@ impl AppController {
         match self.state.lock_vault() {
             Ok(status) => {
                 self.status = status;
+                let _ = self.state.take_pending_lock_broadcast();
                 self.clear_sensitive_view_state();
                 self.sync_clock_task(cx);
                 cx.emit(AppEvent::VaultLocked);
@@ -262,7 +278,10 @@ impl AppController {
         input: AddAccountInput,
         cx: &mut Context<Self>,
     ) -> Result<AccountOtpView, IpcError> {
-        let added = self.state.add_account(input)?;
+        let added = self
+            .state
+            .add_account(input)
+            .map_err(|e| self.check_locked_err(e, cx))?;
         self.sync_vault_state(cx);
         self.notify_toast("已添加 2FA 账号".to_string(), cx);
         Ok(added)
@@ -276,7 +295,8 @@ impl AppController {
     ) -> Result<BatchImportResult, IpcError> {
         let report = self
             .state
-            .add_accounts_batch_detailed(inputs, skip_invalid)?;
+            .add_accounts_batch_detailed(inputs, skip_invalid)
+            .map_err(|e| self.check_locked_err(e, cx))?;
         self.sync_vault_state(cx);
         Ok(report)
     }
@@ -286,14 +306,19 @@ impl AppController {
         input: UpdateAccountInput,
         cx: &mut Context<Self>,
     ) -> Result<AccountOtpView, IpcError> {
-        let updated = self.state.update_account(input)?;
+        let updated = self
+            .state
+            .update_account(input)
+            .map_err(|e| self.check_locked_err(e, cx))?;
         self.sync_vault_state(cx);
         self.notify_toast("已保存账号更改".to_string(), cx);
         Ok(updated)
     }
 
     pub fn delete_account(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), IpcError> {
-        self.state.delete_account(id)?;
+        self.state
+            .delete_account(id)
+            .map_err(|e| self.check_locked_err(e, cx))?;
         self.sync_vault_state(cx);
         self.notify_toast("已删除账号".to_string(), cx);
         Ok(())
@@ -304,7 +329,9 @@ impl AppController {
         ordered_ids: Vec<String>,
         cx: &mut Context<Self>,
     ) -> Result<(), IpcError> {
-        self.state.reorder_accounts(ordered_ids)?;
+        self.state
+            .reorder_accounts(ordered_ids)
+            .map_err(|e| self.check_locked_err(e, cx))?;
         self.refresh_accounts(cx);
         Ok(())
     }
@@ -314,7 +341,10 @@ impl AppController {
         id: &str,
         cx: &mut Context<Self>,
     ) -> Result<AccountOtpView, IpcError> {
-        let updated = self.state.increment_hotp(id)?;
+        let updated = self
+            .state
+            .increment_hotp(id)
+            .map_err(|e| self.check_locked_err(e, cx))?;
         self.refresh_accounts(cx);
         Ok(updated)
     }
@@ -325,7 +355,10 @@ impl AppController {
         show_toast: bool,
         cx: &mut Context<Self>,
     ) -> Result<CopyOtpResult, IpcError> {
-        let res = self.state.copy_account_otp(id)?;
+        let res = self
+            .state
+            .copy_account_otp(id)
+            .map_err(|e| self.check_locked_err(e, cx))?;
         if show_toast {
             let msg = if res.clear_after_seconds > 0 {
                 format!(
@@ -346,7 +379,10 @@ impl AppController {
         settings: VaultSettings,
         cx: &mut Context<Self>,
     ) -> Result<VaultSettings, IpcError> {
-        let saved = self.state.update_settings(settings)?;
+        let saved = self
+            .state
+            .update_settings(settings)
+            .map_err(|e| self.check_locked_err(e, cx))?;
         self.status.settings = saved.clone();
         cx.emit(AppEvent::SettingsChanged(saved.clone()));
         cx.emit(AppEvent::VaultUpdated);
@@ -385,7 +421,8 @@ impl AppController {
         cx.emit(AppEvent::ShowToast(message));
     }
 
-    pub fn request_main_action(&self, action: MainWindowAction, cx: &mut Context<Self>) {
+    pub fn request_main_action(&mut self, action: MainWindowAction, cx: &mut Context<Self>) {
+        self.pending_main_action = Some(action);
         cx.emit(AppEvent::RequestMainAction(action));
     }
 
@@ -401,13 +438,31 @@ impl AppController {
         cx.emit(AppEvent::RequestQuitApp);
     }
 
+    fn check_locked_err(&mut self, err: IpcError, cx: &mut Context<Self>) -> IpcError {
+        if err.code == ErrorCode::VaultLocked {
+            self.handle_locked_transition(cx);
+        }
+        err
+    }
+
     fn clear_sensitive_view_state(&mut self) {
+        for acc in &mut self.accounts {
+            acc.code.zeroize();
+        }
         self.accounts.clear();
+        self.base64_session.raw_input.zeroize();
         self.base64_session = Base64SessionState::default();
+        self.pending_main_action = None;
     }
 
     fn handle_locked_transition(&mut self, cx: &mut Context<Self>) {
+        let _ = self.state.take_pending_lock_broadcast();
         if let Ok(status) = self.state.get_vault_status() {
+            if status.unlocked {
+                // Vault was already unlocked again before the stale broadcast arrived; do NOT wipe!
+                self.status = status;
+                return;
+            }
             self.status = status;
         } else {
             self.status.unlocked = false;
@@ -444,7 +499,6 @@ impl AppController {
                     let cur_ms = current_unix_ms();
                     controller.now_ms = cur_ms;
 
-                    // Detect whether any TOTP account rolled over a period boundary
                     let rolled_over = controller.accounts.iter().any(|acc| {
                         if acc.otp_type != OtpType::Totp {
                             return false;
@@ -557,20 +611,16 @@ mod tests {
             assert!(c.status().unlocked);
             assert!(c.is_clock_active());
 
-            // Switching to Base64 view pauses the 1 Hz OTP clock
             c.set_main_on_auth_view(false, cx);
             assert!(!c.is_clock_active());
 
-            // Showing popup resumes clock even when main is on Base64
             c.set_popup_visible(true, cx);
             assert!(c.is_clock_active());
 
-            // Hiding popup & returning to auth view
             c.set_popup_visible(false, cx);
             c.set_main_on_auth_view(true, cx);
             assert!(c.is_clock_active());
 
-            // Adding an account & copying OTP updates state & clipboard
             let added = c
                 .add_account(
                     AddAccountInput {
@@ -592,7 +642,6 @@ mod tests {
             c.copy_account_otp(&added.id, true, cx).unwrap();
             assert!(cb.get_text().unwrap().is_some());
 
-            // Save Base64 session, then lock -> both accounts and Base64 session clear immediately
             c.set_base64_session(Base64SessionState {
                 raw_input: "SGVsbG8=".into(),
                 output_format: Base64OutputFormat::Utf8,

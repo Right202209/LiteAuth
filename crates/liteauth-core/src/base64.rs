@@ -197,11 +197,15 @@ fn find_data_uri_base64_prefix_len(s: &str) -> Option<usize> {
     if s.len() < 13 {
         return None;
     }
-    let header_slice = &s[..s.len().min(256)];
-    let first_five = header_slice.get(..5)?;
+    let first_five = s.get(..5)?;
     if !first_five.eq_ignore_ascii_case("data:") {
         return None;
     }
+    let mut end = s.len().min(256);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let header_slice = &s[..end];
     let comma_idx = header_slice.find(',')?;
     let before_comma = &header_slice[5..comma_idx];
     if before_comma.contains('\n') || before_comma.contains('\r') {
@@ -521,6 +525,14 @@ mod tests {
         assert!(err.message.contains('!'));
         assert_eq!(err.error_index, Some(100));
         assert_eq!(err.error_char, Some('!'));
+
+        // Regression test: long multi-byte CJK input (>256 bytes) must not panic on UTF-8 boundary
+        let long_cjk = "你".repeat(100);
+        let Base64DecodeResult::Error(cjk_err) = decode_base64(&long_cjk) else {
+            panic!("expected Error for CJK input");
+        };
+        assert_eq!(cjk_err.error_index, Some(0));
+        assert_eq!(cjk_err.error_char, Some('你'));
     }
 
     #[test]

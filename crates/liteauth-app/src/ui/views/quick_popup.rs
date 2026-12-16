@@ -266,16 +266,21 @@ impl QuickPopupWindow {
                 .background_executor()
                 .spawn(async move { core_state.unlock_vault(Some((*pw).clone())) })
                 .await;
+
+            // Update AppController unconditionally even if QuickPopup lost focus during Argon2id
+            let err_opt = match res {
+                Ok(status) => {
+                    controller.update(cx, |c, cx| c.apply_unlocked_status(status, cx));
+                    None
+                }
+                Err(err) => Some(err),
+            };
+
             let _ = this.update(cx, |popup, cx| {
                 popup.unlocking = false;
                 unlock_input.update(cx, |i, cx| i.clear(cx));
-                match res {
-                    Ok(status) => {
-                        controller.update(cx, |c, cx| c.apply_unlocked_status(status, cx));
-                    }
-                    Err(err) => {
-                        popup.unlock_error = Some(format_error_message(&err));
-                    }
+                if let Some(err) = err_opt {
+                    popup.unlock_error = Some(format_error_message(&err));
                 }
                 cx.notify();
             });
@@ -312,7 +317,12 @@ impl QuickPopupWindow {
         cx: &mut Context<Self>,
     ) {
         let list = self.visible_accounts(cx);
-        if let Some(acc) = list.get(self.selected_index) {
+        if list.is_empty() {
+            return;
+        }
+        let idx = self.selected_index.min(list.len() - 1);
+        self.selected_index = idx;
+        if let Some(acc) = list.get(idx) {
             self.copy_and_auto_hide(acc.id.clone(), cx);
         }
     }

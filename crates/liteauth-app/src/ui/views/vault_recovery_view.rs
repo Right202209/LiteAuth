@@ -157,6 +157,10 @@ impl VaultRecoveryView {
                 match res {
                     Ok(status) => {
                         view.confirm_reset = false;
+                        view.backup_bytes = None;
+                        view.backup_filename = None;
+                        view.passphrase_input
+                            .update(cx, |input, cx| input.clear(cx));
                         controller.update(cx, |c, cx| {
                             c.apply_unlocked_status(status, cx);
                             c.notify_toast("已归档损坏文件并初始化空密钥库".to_string(), cx);

@@ -87,8 +87,8 @@ fn start_windows_tray(state: Arc<AppState>, tx: Sender<DesktopCommand>) -> TrayH
                     let anchor = RectI32::new(
                         rect.position.x.round() as i32,
                         rect.position.y.round() as i32,
-                        rect.size.width.round().max(0.0) as u32,
-                        rect.size.height.round().max(0.0) as u32,
+                        rect.size.width,
+                        rect.size.height,
                     );
                     let cursor = (position.x.round() as i32, position.y.round() as i32);
                     let _ = tx.send_blocking(DesktopCommand::ToggleQuickPopup { anchor, cursor });

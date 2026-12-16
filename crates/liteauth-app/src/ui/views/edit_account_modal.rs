@@ -197,7 +197,11 @@ impl EditAccountModal {
                 pw_input.update(cx, |input, cx| input.clear(cx));
                 match result {
                     Ok(data) => {
-                        modal.revealed = Some(data);
+                        // Ignore stale reveal completion if the user collapsed the section or locked the vault
+                        if modal.reveal_section_open && modal.controller.read(cx).status().unlocked
+                        {
+                            modal.revealed = Some(data);
+                        }
                     }
                     Err(err) => {
                         modal.error = Some(format_error_message(&err));

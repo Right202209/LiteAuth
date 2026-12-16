@@ -3,6 +3,7 @@ use image::{DynamicImage, GrayImage, ImageFormat, RgbaImage};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::{LiteAuthError, Result};
 use crate::otp::migration::parse_migration_uri;
@@ -171,56 +172,111 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<
     Ok(out.into_inner())
 }
 
-/// Captures the full Windows virtual desktop into a PNG preview for screen-region QR snipping.
+/// Captures the full Windows virtual desktop into raw PNG bytes without intermediate Base64 encoding.
+/// Uses checked allocation math, validates `SelectObject`, RAII GDI guards, and `Zeroizing` pixel buffers.
 #[cfg(windows)]
-pub fn capture_virtual_screen_png() -> Result<(ScreenCapturePreview, Vec<u8>)> {
+pub fn capture_virtual_screen_raw_png() -> Result<(u32, u32, Zeroizing<Vec<u8>>)> {
     use std::mem::size_of;
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
+        HDC, HGDIOBJ, HGDI_ERROR, SRCCOPY,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN,
     };
 
+    const MAX_CAPTURE_DIM: i32 = 16_384;
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ReleaseDC(std::ptr::null_mut(), self.0);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard(HGDIOBJ);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if vw <= 0 || vh <= 0 {
+        if vw <= 0 || vh <= 0 || vw > MAX_CAPTURE_DIM || vh > MAX_CAPTURE_DIM {
             return Err(LiteAuthError::SystemError(
-                "Unable to determine screen dimensions".into(),
+                "Unable to determine safe screen dimensions".into(),
             ));
         }
 
-        let hdc_screen = GetDC(std::ptr::null_mut());
-        if hdc_screen.is_null() {
+        let buf_len = (vw as usize)
+            .checked_mul(vh as usize)
+            .and_then(|px_cnt| px_cnt.checked_mul(4))
+            .filter(|&len| len <= MAX_CAPTURE_BYTES)
+            .ok_or_else(|| {
+                LiteAuthError::SystemError("Virtual screen buffer size exceeds safe limit".into())
+            })?;
+
+        let hdc_screen = ScreenDcGuard(GetDC(std::ptr::null_mut()));
+        if hdc_screen.0.is_null() {
             return Err(LiteAuthError::SystemError("Failed to get screen DC".into()));
         }
 
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        if hdc_mem.is_null() {
-            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+        let hdc_mem = MemDcGuard(CreateCompatibleDC(hdc_screen.0));
+        if hdc_mem.0.is_null() {
             return Err(LiteAuthError::SystemError(
                 "Failed to create compatible DC".into(),
             ));
         }
-        let hbm = CreateCompatibleBitmap(hdc_screen, vw, vh);
-        if hbm.is_null() {
-            DeleteDC(hdc_mem);
-            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+
+        let hbm = BitmapGuard(CreateCompatibleBitmap(hdc_screen.0, vw, vh) as HGDIOBJ);
+        if hbm.0.is_null() {
             return Err(LiteAuthError::SystemError(
                 "Failed to create compatible bitmap".into(),
             ));
         }
-        let old_obj = SelectObject(hdc_mem, hbm);
 
-        let blt_ok = BitBlt(hdc_mem, 0, 0, vw, vh, hdc_screen, vx, vy, SRCCOPY);
+        let old_obj = SelectObject(hdc_mem.0, hbm.0);
+        if old_obj.is_null() || old_obj == HGDI_ERROR {
+            return Err(LiteAuthError::SystemError(
+                "Failed to select screen capture bitmap into DC".into(),
+            ));
+        }
+
+        let blt_ok = BitBlt(hdc_mem.0, 0, 0, vw, vh, hdc_screen.0, vx, vy, SRCCOPY);
         // Deselect `hbm` from `hdc_mem` BEFORE calling `GetDIBits` per Win32 GDI contract.
-        SelectObject(hdc_mem, old_obj);
+        SelectObject(hdc_mem.0, old_obj);
+
+        if blt_ok == 0 {
+            return Err(LiteAuthError::SystemError(
+                "Screen capture BitBlt failed".into(),
+            ));
+        }
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -239,53 +295,52 @@ pub fn capture_virtual_screen_png() -> Result<(ScreenCapturePreview, Vec<u8>)> {
             bmiColors: [std::mem::zeroed(); 1],
         };
 
-        let mut bgra = vec![0u8; (vw as usize) * (vh as usize) * 4];
-        let lines = if blt_ok != 0 {
-            GetDIBits(
-                hdc_mem,
-                hbm,
-                0,
-                vh as u32,
-                bgra.as_mut_ptr() as *mut _,
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
-        } else {
-            0
-        };
-
-        DeleteObject(hbm);
-        DeleteDC(hdc_mem);
-        ReleaseDC(std::ptr::null_mut(), hdc_screen);
-
-        if blt_ok == 0 || lines == 0 {
+        let mut bgra = Zeroizing::new(vec![0u8; buf_len]);
+        let lines = GetDIBits(
+            hdc_mem.0,
+            hbm.0 as _,
+            0,
+            vh as u32,
+            bgra.as_mut_ptr() as *mut _,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        if lines == 0 {
             return Err(LiteAuthError::SystemError(
-                "Screen capture BitBlt/GetDIBits failed".into(),
+                "Screen capture GetDIBits failed".into(),
             ));
         }
 
-        // Convert BGRA -> RGBA
+        // Convert BGRA -> RGBA in place
         for px in bgra.chunks_exact_mut(4) {
             px.swap(0, 2);
             px[3] = 255;
         }
 
-        let png_bytes = encode_rgba_to_png(vw as u32, vh as u32, bgra)?;
-        let preview = ScreenCapturePreview {
-            width: vw as u32,
-            height: vh as u32,
-            png_base64: BASE64.encode(&png_bytes),
-        };
-        Ok((preview, png_bytes))
+        let mut rgba_owned = std::mem::take(&mut *bgra);
+        let png_res = encode_rgba_to_png(vw as u32, vh as u32, rgba_owned.clone());
+        zeroize::Zeroize::zeroize(&mut rgba_owned);
+        let png_bytes = Zeroizing::new(png_res?);
+        Ok((vw as u32, vh as u32, png_bytes))
     }
 }
 
 #[cfg(not(windows))]
-pub fn capture_virtual_screen_png() -> Result<(ScreenCapturePreview, Vec<u8>)> {
-    let _ = BASE64;
+pub fn capture_virtual_screen_raw_png() -> Result<(u32, u32, Zeroizing<Vec<u8>>)> {
     Err(LiteAuthError::SystemError(
         "Screen capture is only supported on Windows".into(),
     ))
+}
+
+/// Captures the full Windows virtual desktop into a PNG preview for screen-region QR snipping.
+pub fn capture_virtual_screen_png() -> Result<(ScreenCapturePreview, Vec<u8>)> {
+    let (width, height, png_bytes) = capture_virtual_screen_raw_png()?;
+    let preview = ScreenCapturePreview {
+        width,
+        height,
+        png_base64: BASE64.encode(&png_bytes),
+    };
+    Ok((preview, (*png_bytes).clone()))
 }
 
 #[cfg(test)]
