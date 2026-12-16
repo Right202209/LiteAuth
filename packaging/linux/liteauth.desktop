@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=LiteAuth
+Comment=Lightweight offline-first 2FA authenticator
+Exec=liteauth
+Icon=liteauth
+Terminal=false
+Type=Application
+Categories=Utility;Security;
+StartupWMClass=liteauth

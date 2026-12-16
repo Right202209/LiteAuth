@@ -141,15 +141,15 @@
 
 ---
 
-## 5. 推荐技术架构
+## 5. 技术架构
 
-为兼顾 Google Authenticator 级别的精致 Material UI 与原生级轻量体积，采用 **Tauri 2 + Rust + React (TypeScript)** 架构：
+为兼顾 Google Authenticator 级别的精致 Material UI 与极致原生轻量化表现，采用 **100% 纯 Rust + GPUI（Cargo Workspace）** 架构：
 
-- **Rust 核心层（`src-tauri/`）**：
-  - 负责全部安全敏感与系统集成逻辑：TOTP/HOTP 计算、Base32 与 `otpauth://` / `otpauth-migration://` 解析、本地加密 Vault 读写（AES-256-GCM / Argon2id / Windows DPAPI / Linux `UnixKeyFileProtector`）、损坏归档与备份恢复、便携模式路径解析、二维码编解码、剪贴板保护与纯文本/OTP 剪贴板 IPC、系统托盘与快捷浮窗定位、多屏 DPI 窗口几何恢复、非敏感偏好 `prefs.json`、防录屏与全局快捷键。
-- **前端展示层（`src/`）**：
-  - 使用 Windows WebView2 / Linux WebKitGTK 渲染，React + TypeScript 构建 Material Design 3 界面（含主窗口 2FA 列表、离线 Base64 解码视图、损坏恢复引导视图与 `?view=quick-popup` 托盘快捷搜索浮窗），仅负责视图展示、搜索过滤、虚拟列表滚动、拖拽交互与动画。
-  - 前端不直接持久化任何敏感数据，所有增删改查及验证码获取均通过类型安全的 Tauri IPC Command 与 Rust 层通信（且高危管理命令限制仅允许主窗口调用）。
+- **核心库层（`crates/liteauth-core/`）**：
+  - 零 GUI 依赖，负责全部安全敏感与核心逻辑：TOTP/HOTP 计算、Base32 与 `otpauth://` / `otpauth-migration://` 解析、本地加密 Vault 读写（AES-256-GCM / Argon2id / Windows DPAPI / Linux `UnixKeyFileProtector`）、损坏归档与备份恢复、便携模式路径解析、二维码编解码（含布尔矩阵导出）、离线 Base64 解码与格式化工具、剪贴板保护与定时清理、多屏 DPI 窗口几何恢复、非敏感偏好 `prefs.json`、防录屏与锁屏检测。
+- **GPUI 原生表现与系统集成层（`crates/liteauth-app/`）**：
+  - 基于 `gpui 0.3` GPU 加速原生渲染构建 Material Design 3 界面（含主窗口 2FA 虚拟列表、离线 Base64 解码视图、损坏恢复引导视图、锁定界面、各类弹窗与 `344×410` 无边框托盘快捷搜索浮窗）。
+  - 结合原生桌面集成 crate（Windows `tray-icon` / Linux 纯 D-Bus `ksni`、`global-hotkey`、`auto-launch`、`rfd` 原生文件对话框与 Win32 `HWND` 控制），摆脱 WebView / Node.js 运行时开销，实现所有图标资源编译内嵌与纯离线运行。
 
 ### 核心数据模型（逻辑结构）
 
