@@ -1,0 +1,73 @@
+[package]
+name = "liteauth-app"
+description = "Lightweight, offline-first, locally encrypted 2FA desktop client built with Rust and GPUI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "liteauth_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "liteauth"
+path = "src/main.rs"
+
+[features]
+default = ["wayland"]
+wayland = ["gpui/wayland", "gpui_platform/wayland"]
+x11 = ["gpui/x11", "gpui_platform/x11"]
+
+[dependencies]
+anyhow = "1"
+async-channel.workspace = true
+auto-launch.workspace = true
+global-hotkey.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+liteauth-core = { path = "../liteauth-core" }
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec = "1"
+unicode-segmentation.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.18", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
+windows-sys.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[package.metadata.deb]
+name = "liteauth"
+maintainer = "LiteAuth Contributors"
+copyright = "2026, LiteAuth Contributors"
+section = "utility"
+priority = "optional"
+assets = [
+  ["target/release/liteauth", "usr/bin/liteauth", "755"],
+  ["packaging/linux/liteauth.desktop", "usr/share/applications/liteauth.desktop", "644"],
+  ["crates/liteauth-app/assets/icons/128x128.png", "usr/share/icons/hicolor/128x128/apps/liteauth.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "liteauth"
+assets = [
+  { source = "target/release/liteauth", dest = "/usr/bin/liteauth", mode = "755" },
+  { source = "packaging/linux/liteauth.desktop", dest = "/usr/share/applications/liteauth.desktop", mode = "644" },
+  { source = "crates/liteauth-app/assets/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/liteauth.png", mode = "644" },
+]
