@@ -1,0 +1,39 @@
+[package]
+name = "liteauth-core"
+description = "Core cryptographic, OTP, vault, QR, Base64, and system utilities for LiteAuth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = ["system-clipboard"]
+system-clipboard = ["dep:arboard"]
+
+[dependencies]
+aes-gcm.workspace = true
+arboard = { workspace = true, optional = true }
+argon2.workspace = true
+data-encoding.workspace = true
+directories.workspace = true
+hmac.workspace = true
+image.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+rqrr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+arboard.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,356 @@
+use data_encoding::BASE64;
+use image::{DynamicImage, GrayImage, ImageFormat, RgbaImage};
+use qrcode::render::svg;
+use qrcode::QrCode;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{LiteAuthError, Result};
+use crate::otp::migration::parse_migration_uri;
+use crate::otp::uri::{parse_otpauth_uri, ParsedOtpAccount};
+
+const MAX_QR_IMAGE_BYTES: usize = 20 * 1024 * 1024; // 20 MiB
+const MAX_QR_IMAGE_DIM: u32 = 8_192;
+const MAX_QR_DECODE_ALLOC: u64 = 64 * 1024 * 1024; // 64 MiB
+
+fn bounded_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_QR_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_QR_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_QR_DECODE_ALLOC);
+    limits
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScreenRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenCapturePreview {
+    pub width: u32,
+    pub height: u32,
+    pub png_base64: String,
+}
+
+/// Generates an SVG QR code string for a single `otpauth://` URI.
+pub fn generate_qr_svg(content: &str) -> Result<String> {
+    let code = QrCode::new(content.as_bytes())
+        .map_err(|e| LiteAuthError::QrEncodeFailed(e.to_string()))?;
+    let svg_str = code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(200, 200)
+        .dark_color(svg::Color("#000000"))
+        .light_color(svg::Color("#FFFFFF"))
+        .quiet_zone(true)
+        .build();
+    Ok(svg_str)
+}
+
+/// Generates a square boolean module matrix (`true` = dark module) for native canvas QR rendering.
+pub fn generate_qr_matrix(content: &str) -> Result<(usize, Vec<bool>)> {
+    let code = QrCode::new(content.as_bytes())
+        .map_err(|e| LiteAuthError::QrEncodeFailed(e.to_string()))?;
+    let width = code.width();
+    let colors = code.to_colors();
+    let modules = colors
+        .into_iter()
+        .map(|c| matches!(c, qrcode::Color::Dark))
+        .collect();
+    Ok((width, modules))
+}
+
+/// Decodes all QR payloads found in an encoded image buffer (PNG/JPEG/BMP/WebP).
+pub fn decode_qr_from_image_bytes(bytes: &[u8]) -> Result<Vec<String>> {
+    if bytes.is_empty() || bytes.len() > MAX_QR_IMAGE_BYTES {
+        return Err(LiteAuthError::QrDecodeFailed(
+            "Image size is empty or exceeds 20 MiB limit".into(),
+        ));
+    }
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| LiteAuthError::QrDecodeFailed("Unsupported or invalid image format".into()))?;
+    reader.limits(bounded_image_limits());
+    let img = reader
+        .decode()
+        .map_err(|_| LiteAuthError::QrDecodeFailed("Unsupported or invalid image format".into()))?;
+    decode_qr_from_dynamic_image(&img)
+}
+
+/// Decodes QR payloads from raw RGBA8 pixels (e.g., clipboard image or screen capture).
+pub fn decode_qr_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<String>> {
+    if width == 0 || height == 0 || width > MAX_QR_IMAGE_DIM || height > MAX_QR_IMAGE_DIM {
+        return Err(LiteAuthError::QrDecodeFailed(
+            "RGBA image dimensions out of bounds".into(),
+        ));
+    }
+    let img = RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| LiteAuthError::QrDecodeFailed("Invalid RGBA image dimensions".into()))?;
+    decode_qr_from_dynamic_image(&DynamicImage::ImageRgba8(img))
+}
+
+/// Crops a region from a PNG image buffer and decodes any QR codes inside it.
+pub fn decode_qr_from_cropped_png(png_bytes: &[u8], region: &ScreenRegion) -> Result<Vec<String>> {
+    if region.width < 16 || region.height < 16 {
+        return Err(LiteAuthError::QrDecodeFailed(
+            "Selected region is too small".into(),
+        ));
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(png_bytes), ImageFormat::Png);
+    reader.limits(bounded_image_limits());
+    let img = reader
+        .decode()
+        .map_err(|_| LiteAuthError::QrDecodeFailed("Invalid capture PNG".into()))?;
+    let max_w = img.width().saturating_sub(region.x);
+    let max_h = img.height().saturating_sub(region.y);
+    let crop_w = region.width.min(max_w);
+    let crop_h = region.height.min(max_h);
+    if crop_w < 16 || crop_h < 16 {
+        return Err(LiteAuthError::QrDecodeFailed(
+            "Selected region is outside screen bounds".into(),
+        ));
+    }
+    let cropped = img.crop_imm(region.x, region.y, crop_w, crop_h);
+    decode_qr_from_dynamic_image(&cropped)
+}
+
+/// Parses one or more decoded QR payloads (`otpauth://` or `otpauth-migration://`) into accounts.
+pub fn parse_qr_payloads_to_accounts(payloads: &[String]) -> Result<Vec<ParsedOtpAccount>> {
+    let mut accounts = Vec::new();
+    for payload in payloads {
+        let trimmed = payload.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("otpauth://") {
+            accounts.push(parse_otpauth_uri(trimmed)?);
+        } else if lower.starts_with("otpauth-migration://") {
+            accounts.extend(parse_migration_uri(trimmed)?);
+        }
+    }
+    if accounts.is_empty() {
+        return Err(LiteAuthError::QrDecodeFailed(
+            "No valid otpauth:// or otpauth-migration:// QR code found".into(),
+        ));
+    }
+    Ok(accounts)
+}
+
+fn decode_qr_from_dynamic_image(img: &DynamicImage) -> Result<Vec<String>> {
+    let gray: GrayImage = img.to_luma8();
+    let mut prepared = rqrr::PreparedImage::prepare(gray);
+    let grids = prepared.detect_grids();
+
+    let mut payloads = Vec::new();
+    for grid in grids {
+        if let Ok((_meta, content)) = grid.decode() {
+            if !content.is_empty() {
+                payloads.push(content);
+            }
+        }
+    }
+
+    if payloads.is_empty() {
+        return Err(LiteAuthError::QrDecodeFailed(
+            "No QR code detected in image".into(),
+        ));
+    }
+    Ok(payloads)
+}
+
+/// Encodes an RGBA image into a PNG byte buffer.
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>> {
+    let img = RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| LiteAuthError::SystemError("Invalid screen capture buffer".into()))?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, ImageFormat::Png)
+        .map_err(|e| LiteAuthError::SystemError(format!("PNG encode failed: {e}")))?;
+    Ok(out.into_inner())
+}
+
+/// Captures the full Windows virtual desktop into a PNG preview for screen-region QR snipping.
+#[cfg(windows)]
+pub fn capture_virtual_screen_png() -> Result<(ScreenCapturePreview, Vec<u8>)> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 0 || vh <= 0 {
+            return Err(LiteAuthError::SystemError(
+                "Unable to determine screen dimensions".into(),
+            ));
+        }
+
+        let hdc_screen = GetDC(std::ptr::null_mut());
+        if hdc_screen.is_null() {
+            return Err(LiteAuthError::SystemError("Failed to get screen DC".into()));
+        }
+
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        if hdc_mem.is_null() {
+            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+            return Err(LiteAuthError::SystemError(
+                "Failed to create compatible DC".into(),
+            ));
+        }
+        let hbm = CreateCompatibleBitmap(hdc_screen, vw, vh);
+        if hbm.is_null() {
+            DeleteDC(hdc_mem);
+            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+            return Err(LiteAuthError::SystemError(
+                "Failed to create compatible bitmap".into(),
+            ));
+        }
+        let old_obj = SelectObject(hdc_mem, hbm);
+
+        let blt_ok = BitBlt(hdc_mem, 0, 0, vw, vh, hdc_screen, vx, vy, SRCCOPY);
+        // Deselect `hbm` from `hdc_mem` BEFORE calling `GetDIBits` per Win32 GDI contract.
+        SelectObject(hdc_mem, old_obj);
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: vw,
+                biHeight: -vh, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed(); 1],
+        };
+
+        let mut bgra = vec![0u8; (vw as usize) * (vh as usize) * 4];
+        let lines = if blt_ok != 0 {
+            GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                vh as u32,
+                bgra.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(std::ptr::null_mut(), hdc_screen);
+
+        if blt_ok == 0 || lines == 0 {
+            return Err(LiteAuthError::SystemError(
+                "Screen capture BitBlt/GetDIBits failed".into(),
+            ));
+        }
+
+        // Convert BGRA -> RGBA
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        let png_bytes = encode_rgba_to_png(vw as u32, vh as u32, bgra)?;
+        let preview = ScreenCapturePreview {
+            width: vw as u32,
+            height: vh as u32,
+            png_base64: BASE64.encode(&png_bytes),
+        };
+        Ok((preview, png_bytes))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture_virtual_screen_png() -> Result<(ScreenCapturePreview, Vec<u8>)> {
+    let _ = BASE64;
+    Err(LiteAuthError::SystemError(
+        "Screen capture is only supported on Windows".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Luma;
+
+    fn render_qr_png(content: &str) -> Vec<u8> {
+        let code = QrCode::new(content.as_bytes()).unwrap();
+        let img = code.render::<Luma<u8>>().min_dimensions(240, 240).build();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(img)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn qr_encode_and_decode_roundtrip_for_otpauth_uri() {
+        let uri = "otpauth://totp/GitHub:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
+        let svg = generate_qr_svg(uri).unwrap();
+        assert!(svg.contains("<svg"));
+
+        let (width, modules) = generate_qr_matrix(uri).unwrap();
+        assert!(width >= 21);
+        assert_eq!(modules.len(), width * width);
+        assert!(modules.iter().any(|&dark| dark));
+
+        let png = render_qr_png(uri);
+        let decoded = decode_qr_from_image_bytes(&png).unwrap();
+        assert_eq!(decoded, vec![uri.to_string()]);
+
+        let accounts = parse_qr_payloads_to_accounts(&decoded).unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].issuer, "GitHub");
+        assert_eq!(accounts[0].name, "alice@example.com");
+        assert_eq!(accounts[0].secret.as_str(), "JBSWY3DPEHPK3PXP");
+    }
+
+    #[test]
+    fn decode_cropped_region_from_larger_screen_png() {
+        let uri = "otpauth://totp/AWS:prod?secret=JBSWY3DPEHPK3PXP&issuer=AWS";
+        let qr_png = render_qr_png(uri);
+        let qr_img = image::load_from_memory(&qr_png).unwrap().to_rgba8();
+
+        // Place the QR inside a larger white canvas at (80, 60)
+        let mut canvas = RgbaImage::from_pixel(500, 400, image::Rgba([255, 255, 255, 255]));
+        image::imageops::overlay(&mut canvas, &qr_img, 80, 60);
+        let canvas_png = encode_rgba_to_png(500, 400, canvas.into_raw()).unwrap();
+
+        let region = ScreenRegion {
+            x: 70,
+            y: 50,
+            width: qr_img.width() + 20,
+            height: qr_img.height() + 20,
+        };
+        let decoded = decode_qr_from_cropped_png(&canvas_png, &region).unwrap();
+        assert_eq!(decoded, vec![uri.to_string()]);
+    }
+
+    #[test]
+    fn reject_invalid_image_or_non_otp_qr() {
+        assert!(decode_qr_from_image_bytes(b"not-an-image").is_err());
+        let plain_qr = render_qr_png("https://example.com");
+        let payloads = decode_qr_from_image_bytes(&plain_qr).unwrap();
+        assert!(parse_qr_payloads_to_accounts(&payloads).is_err());
+    }
+}
