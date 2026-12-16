@@ -1,0 +1,1055 @@
+use std::ops::Range;
+use std::time::Duration;
+
+use gpui::{
+    div, prelude::*, px, uniform_list, App, Context, Entity, FocusHandle, Focusable, MouseButton,
+    Pixels, Point, ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window,
+};
+use liteauth_core::format::format_error_message;
+use liteauth_core::state::ParsedAccountPreview;
+use liteauth_core::vault::model::{AccountOtpView, AuthMode, UpdateAccountInput};
+
+use crate::actions::{
+    ActivateSelected, DismissOrHide, FocusSearch, LockVault, NewAccount, PasteClipboardQr,
+    SelectNext, SelectPrev,
+};
+use crate::app_controller::{AppController, AppEvent, AppView, MainWindowAction};
+use crate::theme::ThemePalette;
+use crate::ui::primitives::button::{md_button, ButtonVariant};
+use crate::ui::primitives::text_input::{TextInput, TextInputEvent, TextInputOptions};
+use crate::ui::primitives::toast::md_snackbar;
+use crate::ui::views::account_card::{render_account_card, AccountCardCallbacks, DragAccount};
+use crate::ui::views::empty_state::empty_state_view;
+use crate::ui::views::fab_menu::{fab_menu_overlay, AddMode, FabAction};
+use crate::ui::views::lock_screen::LockScreen;
+use crate::ui::views::top_bar::{render_top_bar, TopBarCallbacks, TopBarProps};
+use crate::ui::views::vault_recovery_view::VaultRecoveryView;
+
+#[derive(Clone)]
+struct ContextMenuState {
+    account: AccountOtpView,
+    position: Point<Pixels>,
+}
+
+/// Active modal overlay hosted by `MainWindow` (completed in Phase 4).
+#[derive(Clone)]
+pub enum ActiveModal {
+    Add {
+        mode: AddMode,
+        previews: Vec<ParsedAccountPreview>,
+    },
+    Edit {
+        account: AccountOtpView,
+        reveal_open: bool,
+    },
+    Delete(AccountOtpView),
+    Settings,
+}
+
+/// Primary 380×640 portrait LiteAuth window.
+/// Hosts Google Authenticator 2FA list (`uniform_list`), TopBar view switcher, FAB menu,
+/// LockScreen, VaultRecoveryView, modals, Base64 view, and SnackBar toasts.
+pub struct MainWindow {
+    controller: Entity<AppController>,
+    focus_handle: FocusHandle,
+    active_view: AppView,
+    view_menu_open: bool,
+    overflow_menu_open: bool,
+    fab_open: bool,
+    search_open: bool,
+    search_input: Entity<TextInput>,
+    selected_id: Option<String>,
+    hovered_card_id: Option<String>,
+    context_menu: Option<ContextMenuState>,
+    active_modal: Option<ActiveModal>,
+    scroll_handle: UniformListScrollHandle,
+    lock_screen: Entity<LockScreen>,
+    recovery_view: Entity<VaultRecoveryView>,
+    toast_message: Option<String>,
+    toast_task: Option<Task<()>>,
+    _subs: Vec<Subscription>,
+}
+
+impl Focusable for MainWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl MainWindow {
+    pub fn new(
+        controller: Entity<AppController>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme_mode = controller.read(cx).settings().theme;
+        let palette = ThemePalette::resolve(theme_mode, window.appearance());
+        let focus_handle = cx.focus_handle();
+
+        let search_input = cx.new(|cx| {
+            TextInput::new(
+                TextInputOptions {
+                    placeholder: "搜索发行方、账号名或备注...".into(),
+                    ..Default::default()
+                },
+                palette,
+                cx,
+            )
+        });
+        let lock_screen = cx.new(|cx| LockScreen::new(controller.clone(), palette, window, cx));
+        let recovery_view =
+            cx.new(|cx| VaultRecoveryView::new(controller.clone(), palette, window, cx));
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &controller,
+            window,
+            |this, _, event: &AppEvent, window, cx| match event {
+                AppEvent::VaultUpdated | AppEvent::SettingsChanged(_) => {
+                    cx.notify();
+                }
+                AppEvent::VaultLocked => {
+                    this.reset_ui_on_lock(window, cx);
+                }
+                AppEvent::VaultUnlocked => {
+                    this.lock_screen.update(cx, |ls, cx| ls.clear_sensitive(cx));
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                AppEvent::ShowToast(msg) => {
+                    this.show_toast(msg.clone(), cx);
+                }
+                AppEvent::RequestMainAction(action) => {
+                    this.handle_main_action(*action, window, cx);
+                }
+                AppEvent::AlwaysOnTopChanged(_)
+                | AppEvent::RequestShowMainWindow
+                | AppEvent::RequestHideQuickPopup
+                | AppEvent::RequestQuitApp => {}
+            },
+        ));
+        subs.push(cx.observe(&controller, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, ev: &TextInputEvent, _window, cx| {
+                if matches!(ev, TextInputEvent::Change) {
+                    this.selected_id = None;
+                    cx.notify();
+                }
+            },
+        ));
+
+        Self {
+            controller,
+            focus_handle,
+            active_view: AppView::Authenticator,
+            view_menu_open: false,
+            overflow_menu_open: false,
+            fab_open: false,
+            search_open: false,
+            search_input,
+            selected_id: None,
+            hovered_card_id: None,
+            context_menu: None,
+            active_modal: None,
+            scroll_handle: UniformListScrollHandle::new(),
+            lock_screen,
+            recovery_view,
+            toast_message: None,
+            toast_task: None,
+            _subs: subs,
+        }
+    }
+
+    pub fn active_view(&self) -> AppView {
+        self.active_view
+    }
+
+    pub fn active_modal(&self) -> Option<&ActiveModal> {
+        self.active_modal.as_ref()
+    }
+
+    pub fn toast_message(&self) -> Option<&str> {
+        self.toast_message.as_deref()
+    }
+
+    pub fn show_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.toast_message = Some(message);
+        self.toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2_600))
+                .await;
+            let _ = this.update(cx, |win, cx| {
+                win.toast_message = None;
+                win.toast_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn filtered_accounts(&self, cx: &App) -> Vec<AccountOtpView> {
+        let accounts = self.controller.read(cx).accounts();
+        let query = self.search_input.read(cx).text().trim().to_lowercase();
+        if query.is_empty() {
+            return accounts.to_vec();
+        }
+        accounts
+            .iter()
+            .filter(|acc| {
+                let haystack = format!("{} {} {}", acc.issuer, acc.name, acc.note).to_lowercase();
+                haystack.contains(&query)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn reset_ui_on_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = AppView::Authenticator;
+        self.view_menu_open = false;
+        self.overflow_menu_open = false;
+        self.fab_open = false;
+        self.search_open = false;
+        self.search_input.update(cx, |input, cx| input.clear(cx));
+        self.selected_id = None;
+        self.hovered_card_id = None;
+        self.context_menu = None;
+        self.active_modal = None;
+        self.controller
+            .update(cx, |c, cx| c.set_main_on_auth_view(true, cx));
+        let lock_fh = self.lock_screen.read(cx).focus_handle_for_input(cx);
+        lock_fh.focus(window, cx);
+        cx.notify();
+    }
+
+    fn switch_view(&mut self, view: AppView, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = view;
+        self.view_menu_open = false;
+        self.overflow_menu_open = false;
+        self.fab_open = false;
+        self.context_menu = None;
+        if view != AppView::Authenticator {
+            self.search_open = false;
+            self.search_input.update(cx, |input, cx| input.clear(cx));
+            self.selected_id = None;
+        }
+        self.controller.update(cx, |c, cx| {
+            c.set_main_on_auth_view(view == AppView::Authenticator, cx);
+        });
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn handle_main_action(
+        &mut self,
+        action: MainWindowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.controller.read(cx).status().unlocked {
+            return;
+        }
+        self.switch_view(AppView::Authenticator, window, cx);
+        match action {
+            MainWindowAction::OpenAddAccount => {
+                self.active_modal = Some(ActiveModal::Add {
+                    mode: AddMode::Manual,
+                    previews: Vec::new(),
+                });
+            }
+            MainWindowAction::OpenSettings => {
+                self.active_modal = Some(ActiveModal::Settings);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.controller.read(cx).status().unlocked || self.active_view != AppView::Authenticator
+        {
+            return;
+        }
+        self.search_open = true;
+        let fh = self.search_input.focus_handle(cx);
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_new_account(&mut self, _: &NewAccount, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.controller.read(cx).status().unlocked {
+            return;
+        }
+        self.fab_open = false;
+        self.active_modal = Some(ActiveModal::Add {
+            mode: AddMode::Manual,
+            previews: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    fn on_lock_vault(&mut self, _: &LockVault, _window: &mut Window, cx: &mut Context<Self>) {
+        let status = self.controller.read(cx).status();
+        if status.unlocked && status.auth_mode == AuthMode::MasterPassword {
+            self.controller.update(cx, |c, cx| c.lock_vault(cx));
+        }
+    }
+
+    fn on_paste_clipboard_qr(
+        &mut self,
+        _: &PasteClipboardQr,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.controller.read(cx).status().unlocked
+            || self.active_view != AppView::Authenticator
+            || self.active_modal.is_some()
+        {
+            return;
+        }
+        let core_state = self.controller.read(cx).core_state();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { core_state.decode_qr_from_clipboard() })
+                .await;
+            let _ = this.update(cx, |win, cx| match res {
+                Ok(previews) if !previews.is_empty() => {
+                    let mode = if previews.len() > 1 {
+                        AddMode::Batch
+                    } else {
+                        AddMode::Manual
+                    };
+                    win.active_modal = Some(ActiveModal::Add { mode, previews });
+                    cx.notify();
+                }
+                Ok(_) => win.show_toast("剪贴板图片中未找到有效二维码".to_string(), cx),
+                Err(err) => win.show_toast(format_error_message(&err), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn on_dismiss_or_hide(
+        &mut self,
+        _: &DismissOrHide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_modal.is_some() {
+            self.active_modal = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.fab_open {
+            self.fab_open = false;
+            cx.notify();
+            return;
+        }
+        if self.view_menu_open || self.overflow_menu_open {
+            self.view_menu_open = false;
+            self.overflow_menu_open = false;
+            cx.notify();
+            return;
+        }
+        if self.search_open {
+            self.search_open = false;
+            self.search_input.update(cx, |input, cx| input.clear(cx));
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_view != AppView::Authenticator || self.active_modal.is_some() {
+            return;
+        }
+        let visible = self.filtered_accounts(cx);
+        if visible.is_empty() {
+            return;
+        }
+        let next_idx = match &self.selected_id {
+            Some(cur) => visible
+                .iter()
+                .position(|a| &a.id == cur)
+                .map(|i| (i + 1).min(visible.len() - 1))
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.selected_id = Some(visible[next_idx].id.clone());
+        self.scroll_handle
+            .scroll_to_item(next_idx, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn on_select_prev(&mut self, _: &SelectPrev, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_view != AppView::Authenticator || self.active_modal.is_some() {
+            return;
+        }
+        let visible = self.filtered_accounts(cx);
+        if visible.is_empty() {
+            return;
+        }
+        let prev_idx = match &self.selected_id {
+            Some(cur) => visible
+                .iter()
+                .position(|a| &a.id == cur)
+                .map(|i| i.saturating_sub(1))
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.selected_id = Some(visible[prev_idx].id.clone());
+        self.scroll_handle
+            .scroll_to_item(prev_idx, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn on_activate_selected(
+        &mut self,
+        _: &ActivateSelected,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_view != AppView::Authenticator || self.active_modal.is_some() {
+            return;
+        }
+        if let Some(id) = self.selected_id.clone() {
+            self.copy_account_otp(&id, cx);
+        }
+    }
+
+    fn copy_account_otp(&mut self, id: &str, cx: &mut Context<Self>) {
+        let res = self
+            .controller
+            .update(cx, |c, cx| c.copy_account_otp(id, true, cx));
+        if let Err(err) = res {
+            self.show_toast(format_error_message(&err), cx);
+        }
+    }
+
+    fn toggle_pin_account(&mut self, account: AccountOtpView, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let res = self.controller.update(cx, |c, cx| {
+            c.update_account(
+                UpdateAccountInput {
+                    id: account.id,
+                    issuer: account.issuer,
+                    name: account.name,
+                    note: account.note,
+                    pinned: !account.pinned,
+                },
+                cx,
+            )
+        });
+        if let Err(err) = res {
+            self.show_toast(format_error_message(&err), cx);
+        }
+    }
+
+    fn handle_drop_reorder(
+        &mut self,
+        dragged: &DragAccount,
+        target_id: &str,
+        target_pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged.id == target_id || dragged.pinned != target_pinned {
+            return;
+        }
+        let mut ids: Vec<String> = self
+            .controller
+            .read(cx)
+            .accounts()
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        let Some(from_idx) = ids.iter().position(|id| id == &dragged.id) else {
+            return;
+        };
+        let Some(to_idx) = ids.iter().position(|id| id == target_id) else {
+            return;
+        };
+        let moved = ids.remove(from_idx);
+        ids.insert(to_idx, moved);
+        if let Err(err) = self
+            .controller
+            .update(cx, |c, cx| c.reorder_accounts(ids, cx))
+        {
+            self.show_toast(format_error_message(&err), cx);
+        }
+    }
+
+    fn render_context_menu(
+        &self,
+        menu: &ContextMenuState,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let account_edit = menu.account.clone();
+        let account_pin = menu.account.clone();
+        let account_reveal = menu.account.clone();
+        let account_del = menu.account.clone();
+        let pinned = menu.account.pinned;
+
+        let x = f32::from(menu.position.x).clamp(12.0, 180.0);
+        let y = f32::from(menu.position.y).clamp(56.0, 460.0);
+
+        div()
+            .id("account-context-menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(184.0))
+            .p(px(6.0))
+            .rounded(px(12.0))
+            .bg(palette.surface_elevated)
+            .border_1()
+            .border_color(palette.divider)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(context_menu_item(
+                "ctx-edit",
+                "编辑名称与备注",
+                false,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.active_modal = Some(ActiveModal::Edit {
+                        account: account_edit.clone(),
+                        reveal_open: false,
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(context_menu_item(
+                "ctx-pin",
+                if pinned {
+                    "取消置顶"
+                } else {
+                    "置顶账号"
+                },
+                false,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_pin_account(account_pin.clone(), cx);
+                }),
+            ))
+            .child(context_menu_item(
+                "ctx-reveal",
+                "查看密钥 / 导出二维码",
+                false,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.active_modal = Some(ActiveModal::Edit {
+                        account: account_reveal.clone(),
+                        reveal_open: true,
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(div().h(px(1.0)).my(px(2.0)).bg(palette.divider))
+            .child(context_menu_item(
+                "ctx-delete",
+                "删除账号",
+                true,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.active_modal = Some(ActiveModal::Delete(account_del.clone()));
+                    cx.notify();
+                }),
+            ))
+    }
+}
+
+fn context_menu_item(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    palette: ThemePalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .text_size(px(13.0))
+        .text_color(if danger {
+            palette.warning
+        } else {
+            palette.text_primary
+        })
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(if danger {
+                palette.warning_bg
+            } else {
+                palette.surface_hover
+            })
+        })
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
+        .child(label)
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = self.controller.read(cx).status().clone();
+        let palette = ThemePalette::resolve(status.settings.theme, window.appearance());
+        self.search_input
+            .update(cx, |input, _| input.set_palette(palette));
+
+        // 1. Corrupted vault recovery screen
+        if status.corrupted {
+            return div()
+                .relative()
+                .size_full()
+                .bg(palette.bg)
+                .child(self.recovery_view.clone())
+                .when_some(self.toast_message.clone(), |this, msg| {
+                    this.child(md_snackbar(msg, palette))
+                })
+                .into_any_element();
+        }
+
+        // 2. Master password lock screen
+        if !status.unlocked {
+            return div()
+                .relative()
+                .size_full()
+                .bg(palette.bg)
+                .child(self.lock_screen.clone())
+                .when_some(self.toast_message.clone(), |this, msg| {
+                    this.child(md_snackbar(msg, palette))
+                })
+                .into_any_element();
+        }
+
+        let visible_accounts = self.filtered_accounts(cx);
+        let has_query = !self.search_input.read(cx).text().trim().is_empty();
+        let privacy_mask = status.settings.privacy_mask;
+        let selected_id = self.selected_id.clone();
+        let hovered_card_id = self.hovered_card_id.clone();
+
+        let ent_select_view = cx.entity();
+        let top_bar = render_top_bar(
+            TopBarProps {
+                active_view: self.active_view,
+                view_menu_open: self.view_menu_open,
+                overflow_menu_open: self.overflow_menu_open,
+                search_open: self.search_open,
+                always_on_top: status.settings.always_on_top,
+                can_lock: status.auth_mode == AuthMode::MasterPassword,
+                search_input: self.search_input.clone(),
+                palette,
+            },
+            TopBarCallbacks {
+                on_toggle_view_menu: Box::new(cx.listener(|this, _, _, cx| {
+                    this.view_menu_open = !this.view_menu_open;
+                    this.overflow_menu_open = false;
+                    this.fab_open = false;
+                    this.context_menu = None;
+                    cx.notify();
+                })),
+                on_select_view: Box::new(move |view, _, window, cx| {
+                    ent_select_view.update(cx, |this, cx| {
+                        this.switch_view(view, window, cx);
+                    });
+                }),
+                on_toggle_search: Box::new(cx.listener(|this, _, window, cx| {
+                    this.search_open = true;
+                    let fh = this.search_input.focus_handle(cx);
+                    fh.focus(window, cx);
+                    cx.notify();
+                })),
+                on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
+                    this.search_open = false;
+                    this.search_input.update(cx, |input, cx| input.clear(cx));
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                })),
+                on_toggle_always_on_top: Box::new(cx.listener(|this, _, _, cx| {
+                    this.controller
+                        .update(cx, |c, cx| c.toggle_always_on_top(cx));
+                })),
+                on_toggle_overflow: Box::new(cx.listener(|this, _, _, cx| {
+                    this.overflow_menu_open = !this.overflow_menu_open;
+                    this.view_menu_open = false;
+                    this.fab_open = false;
+                    this.context_menu = None;
+                    cx.notify();
+                })),
+                on_open_settings: Box::new(cx.listener(|this, _, _, cx| {
+                    this.overflow_menu_open = false;
+                    this.active_modal = Some(ActiveModal::Settings);
+                    cx.notify();
+                })),
+                on_lock: Box::new(cx.listener(|this, _, _, cx| {
+                    this.overflow_menu_open = false;
+                    this.controller.update(cx, |c, cx| c.lock_vault(cx));
+                })),
+            },
+        );
+
+        let main_entity = cx.entity();
+        let body = match self.active_view {
+            AppView::Authenticator => {
+                if visible_accounts.is_empty() {
+                    empty_state_view(
+                        has_query,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_modal = Some(ActiveModal::Add {
+                                mode: AddMode::Manual,
+                                previews: Vec::new(),
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                } else {
+                    let item_count = visible_accounts.len();
+                    uniform_list(
+                        "account-uniform-list",
+                        item_count,
+                        move |range: Range<usize>, _window, cx| {
+                            let mut rows = Vec::with_capacity(range.len());
+                            for idx in range {
+                                let acc = visible_accounts[idx].clone();
+                                let id_copy = acc.id.clone();
+                                let id_hotp = acc.id.clone();
+                                let id_hover = acc.id.clone();
+                                let id_drop = acc.id.clone();
+                                let pinned_drop = acc.pinned;
+                                let acc_menu = acc.clone();
+                                let acc_ctx = acc.clone();
+                                let is_selected = selected_id.as_deref() == Some(acc.id.as_str());
+                                let is_hovered =
+                                    hovered_card_id.as_deref() == Some(acc.id.as_str());
+
+                                let ent_copy = main_entity.clone();
+                                let ent_hotp = main_entity.clone();
+                                let ent_menu = main_entity.clone();
+                                let ent_ctx = main_entity.clone();
+                                let ent_hover = main_entity.clone();
+                                let ent_drop = main_entity.clone();
+                                let _ = cx;
+
+                                rows.push(render_account_card(
+                                    &acc,
+                                    idx,
+                                    is_selected,
+                                    privacy_mask,
+                                    is_hovered,
+                                    !has_query,
+                                    palette,
+                                    AccountCardCallbacks {
+                                        on_copy: Box::new(move |_, _, cx| {
+                                            ent_copy.update(cx, |win, cx| {
+                                                win.selected_id = Some(id_copy.clone());
+                                                win.copy_account_otp(&id_copy, cx);
+                                            });
+                                        }),
+                                        on_refresh_hotp: Box::new(move |_, _, cx| {
+                                            ent_hotp.update(cx, |win, cx| {
+                                                if let Err(err) =
+                                                    win.controller.update(cx, |c, cx| {
+                                                        c.increment_hotp(&id_hotp, cx)
+                                                    })
+                                                {
+                                                    win.show_toast(format_error_message(&err), cx);
+                                                }
+                                            });
+                                        }),
+                                        on_open_menu: Box::new(move |ev, _, cx| {
+                                            ent_menu.update(cx, |win, cx| {
+                                                win.context_menu = Some(ContextMenuState {
+                                                    account: acc_menu.clone(),
+                                                    position: ev.position(),
+                                                });
+                                                win.fab_open = false;
+                                                cx.notify();
+                                            });
+                                        }),
+                                        on_context_menu: Box::new(move |ev, _, cx| {
+                                            ent_ctx.update(cx, |win, cx| {
+                                                win.context_menu = Some(ContextMenuState {
+                                                    account: acc_ctx.clone(),
+                                                    position: ev.position,
+                                                });
+                                                win.fab_open = false;
+                                                cx.notify();
+                                            });
+                                        }),
+                                        on_hover_change: Box::new(move |hovered, _, cx| {
+                                            if privacy_mask {
+                                                ent_hover.update(cx, |win, cx| {
+                                                    if hovered {
+                                                        win.hovered_card_id =
+                                                            Some(id_hover.clone());
+                                                    } else if win.hovered_card_id.as_deref()
+                                                        == Some(id_hover.as_str())
+                                                    {
+                                                        win.hovered_card_id = None;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }),
+                                        on_drop_reorder: Box::new(move |dragged, _, cx| {
+                                            ent_drop.update(cx, |win, cx| {
+                                                win.handle_drop_reorder(
+                                                    dragged,
+                                                    &id_drop,
+                                                    pinned_drop,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                    },
+                                ));
+                            }
+                            rows
+                        },
+                    )
+                    .track_scroll(&self.scroll_handle)
+                    .flex_1()
+                    .w_full()
+                    .py(px(6.0))
+                    .pb(px(84.0))
+                    .into_any_element()
+                }
+            }
+            AppView::Base64 => div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(palette.text_secondary)
+                .child("Base64 解码视图加载中...")
+                .into_any_element(),
+        };
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(palette.bg)
+            .key_context("MainWindow")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_new_account))
+            .on_action(cx.listener(Self::on_lock_vault))
+            .on_action(cx.listener(Self::on_paste_clipboard_qr))
+            .on_action(cx.listener(Self::on_dismiss_or_hide))
+            .on_action(cx.listener(Self::on_select_next))
+            .on_action(cx.listener(Self::on_select_prev))
+            .on_action(cx.listener(Self::on_activate_selected))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.view_menu_open
+                        || this.overflow_menu_open
+                        || this.fab_open
+                        || this.context_menu.is_some()
+                    {
+                        this.view_menu_open = false;
+                        this.overflow_menu_open = false;
+                        this.fab_open = false;
+                        this.context_menu = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(top_bar)
+            // Dismissible `.bak` self-healing recovery notice banner
+            .when_some(status.recovery_notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .bg(palette.warning_bg)
+                        .border_b_1()
+                        .border_color(palette.divider)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(palette.warning)
+                                .child(notice.message),
+                        )
+                        .child(md_button(
+                            "dismiss-recovery-notice",
+                            "知道了",
+                            ButtonVariant::Text,
+                            false,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .update(cx, |c, cx| c.dismiss_recovery_notice(cx));
+                            }),
+                        )),
+                )
+            })
+            .child(body)
+            .when(
+                self.active_view == AppView::Authenticator && self.active_modal.is_none(),
+                |this| {
+                    let ent_fab = cx.entity();
+                    this.child(fab_menu_overlay(
+                        self.fab_open,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.fab_open = !this.fab_open;
+                            this.view_menu_open = false;
+                            this.overflow_menu_open = false;
+                            this.context_menu = None;
+                            cx.notify();
+                        }),
+                        move |action, _, _, cx| {
+                            ent_fab.update(cx, |this, cx| {
+                                this.fab_open = false;
+                                match action {
+                                    FabAction::Add(mode) => {
+                                        this.active_modal = Some(ActiveModal::Add {
+                                            mode,
+                                            previews: Vec::new(),
+                                        });
+                                    }
+                                    FabAction::ScreenSnip => {
+                                        this.show_toast(
+                                            "请使用 Ctrl+V 识别剪贴板截图二维码或选择本地图片"
+                                                .to_string(),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        },
+                    ))
+                },
+            )
+            .when_some(self.context_menu.clone(), |this, menu| {
+                this.child(self.render_context_menu(&menu, palette, cx))
+            })
+            .when_some(self.toast_message.clone(), |this, msg| {
+                this.child(md_snackbar(msg, palette))
+            })
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use gpui::{AppContext, TestAppContext};
+    use liteauth_core::otp::{OtpAlgorithm, OtpType};
+    use liteauth_core::state::AppState;
+    use liteauth_core::system::clipboard::{ClipboardBackend, InMemoryClipboardBackend};
+    use liteauth_core::vault::crypto::{default_key_protector, KdfParams};
+    use liteauth_core::vault::model::AddAccountInput;
+    use liteauth_core::vault::storage::VaultStorage;
+
+    #[gpui::test]
+    fn main_window_search_keyboard_navigation_copy_and_lock(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cb = Arc::new(InMemoryClipboardBackend::default());
+        let state = Arc::new(
+            AppState::new_with_deps(
+                VaultStorage::new(dir.path().join("vault.dat")),
+                default_key_protector(),
+                KdfParams {
+                    m_cost_kib: 1_024,
+                    t_cost: 1,
+                    p_cost: 1,
+                },
+                cb.clone(),
+            )
+            .unwrap(),
+        );
+        state
+            .add_account(AddAccountInput {
+                issuer: "GitHub".into(),
+                name: "alice@example.com".into(),
+                note: "work".into(),
+                secret: "JBSWY3DPEHPK3PXP".into(),
+                otp_type: OtpType::Totp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap();
+        state
+            .add_account(AddAccountInput {
+                issuer: "AWS".into(),
+                name: "prod".into(),
+                note: "cloud".into(),
+                secret: "KRSXG5CTMVRXEZLU".into(),
+                otp_type: OtpType::Totp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap();
+
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+
+        visual_cx.update(|window, app| {
+            main_win.update(app, |win, cx| {
+                assert_eq!(win.filtered_accounts(cx).len(), 2);
+
+                // Keyboard Down -> selects first account; Enter -> copies unspaced 6-digit OTP
+                win.on_select_next(&SelectNext, window, cx);
+                win.on_activate_selected(&ActivateSelected, window, cx);
+                let copied = cb.get_text().unwrap().unwrap();
+                assert_eq!(copied.len(), 6);
+                assert!(!copied.contains(' '));
+            });
+        });
+
+        // After GPUI flushes AppEvent::ShowToast subscription, toast is visible
+        visual_cx.update(|window, app| {
+            main_win.update(app, |win, cx| {
+                assert!(win.toast_message().unwrap().contains("已复制验证码"));
+
+                // Search narrows list to matching account
+                win.search_input
+                    .update(cx, |input, cx| input.set_text("aws", cx));
+                assert_eq!(win.filtered_accounts(cx).len(), 1);
+                assert_eq!(win.filtered_accounts(cx)[0].issuer, "AWS");
+
+                // Switch view to Base64 and back
+                win.switch_view(AppView::Base64, window, cx);
+                assert_eq!(win.active_view(), AppView::Base64);
+                assert!(!controller.read(cx).is_clock_active());
+                win.switch_view(AppView::Authenticator, window, cx);
+                assert!(controller.read(cx).is_clock_active());
+            });
+        });
+    }
+}
