@@ -1,7 +1,38 @@
-use data_encoding::BASE64;
+use data_encoding::{BASE64, BASE64URL, BASE64URL_NOPAD, BASE64_NOPAD};
 
-/// Defensive limit (1 MiB of raw input characters) to keep decoding and rendering responsive.
+/// Defensive limit (Unicode scalar values) for raw decoder input.
 pub const MAX_BASE64_INPUT_CHARS: usize = 1_048_576;
+/// Maximum raw byte count for encoding, before Base64 expansion.
+pub const MAX_BASE64_ENCODE_BYTES: usize = 1_048_576;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Base64Alphabet {
+    #[default]
+    Standard,
+    UrlSafe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("输入内容超过 1 MiB（UTF-8 字节）上限，请分段编码")]
+pub struct Base64EncodeError;
+
+/// Encodes the input bytes as-is, with no whitespace normalization.
+pub fn encode_base64(
+    bytes: &[u8],
+    alphabet: Base64Alphabet,
+    padded: bool,
+) -> Result<String, Base64EncodeError> {
+    if bytes.len() > MAX_BASE64_ENCODE_BYTES {
+        return Err(Base64EncodeError);
+    }
+    let encoding = match (alphabet, padded) {
+        (Base64Alphabet::Standard, true) => BASE64,
+        (Base64Alphabet::Standard, false) => BASE64_NOPAD,
+        (Base64Alphabet::UrlSafe, true) => BASE64URL,
+        (Base64Alphabet::UrlSafe, false) => BASE64URL_NOPAD,
+    };
+    Ok(encoding.encode(bytes))
+}
 
 /// Threshold above which excessive newlines in pasted text are collapsed to prevent layout stalls.
 pub const MAX_RAW_NEWLINES_BEFORE_COLLAPSE: usize = 2_000;
@@ -551,6 +582,63 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn encodes_standard_and_url_safe_alphabets_with_optional_padding() {
+        assert_eq!(
+            encode_base64(&[0xfb, 0xff], Base64Alphabet::Standard, true).unwrap(),
+            "+/8="
+        );
+        assert_eq!(
+            encode_base64(&[0xfb, 0xff], Base64Alphabet::UrlSafe, true).unwrap(),
+            "-_8="
+        );
+        assert_eq!(
+            encode_base64(&[0xfb, 0xff], Base64Alphabet::Standard, false).unwrap(),
+            "+/8"
+        );
+        assert_eq!(
+            encode_base64(&[0xfb, 0xff], Base64Alphabet::UrlSafe, false).unwrap(),
+            "-_8"
+        );
+    }
+
+    #[test]
+    fn encodes_empty_input_as_empty_string_for_both_alphabets() {
+        assert_eq!(
+            encode_base64(&[], Base64Alphabet::Standard, true).unwrap(),
+            ""
+        );
+        assert_eq!(
+            encode_base64(&[], Base64Alphabet::UrlSafe, false).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn preserves_utf8_and_whitespace_bytes_exactly() {
+        let input = "  你好\t\n café  ";
+        for alphabet in [Base64Alphabet::Standard, Base64Alphabet::UrlSafe] {
+            let encoded = encode_base64(input.as_bytes(), alphabet, false).unwrap();
+            let Base64DecodeResult::Ok(decoded) = decode_base64(&encoded) else {
+                panic!("encoded UTF-8/whitespace input should decode");
+            };
+            assert_eq!(decoded.bytes, input.as_bytes());
+            assert_eq!(decoded.text, input);
+        }
+    }
+
+    #[test]
+    fn accepts_maximum_encode_input_and_rejects_one_byte_over() {
+        assert_eq!(MAX_BASE64_ENCODE_BYTES, 1_048_576);
+        let maximum = vec![0x5a; MAX_BASE64_ENCODE_BYTES];
+        let encoded = encode_base64(&maximum, Base64Alphabet::Standard, true).unwrap();
+        assert_eq!(encoded.len(), 1_398_104);
+        assert!(encoded.ends_with('='));
+
+        let oversized = vec![0x5a; MAX_BASE64_ENCODE_BYTES + 1];
+        assert!(encode_base64(&oversized, Base64Alphabet::Standard, true).is_err());
     }
 
     #[test]

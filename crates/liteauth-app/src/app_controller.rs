@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, Context, Entity, EventEmitter, Global, Task};
+use liteauth_core::base64::Base64Alphabet;
 use liteauth_core::error::{ErrorCode, IpcError};
 use liteauth_core::format::{compute_totp_countdown, format_error_message};
 use liteauth_core::otp::OtpType;
@@ -28,11 +29,38 @@ pub enum Base64OutputFormat {
     Hex,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Base64Mode {
+    #[default]
+    Decode,
+    Encode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Base64Settings {
+    pub mode: Base64Mode,
+    pub alphabet: Base64Alphabet,
+    pub padded: bool,
+    pub output_format: Base64OutputFormat,
+    pub pretty_json: bool,
+}
+
+impl Default for Base64Settings {
+    fn default() -> Self {
+        Self {
+            mode: Base64Mode::Decode,
+            alphabet: Base64Alphabet::Standard,
+            padded: true,
+            output_format: Base64OutputFormat::Utf8,
+            pretty_json: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Base64SessionState {
     pub raw_input: String,
-    pub output_format: Base64OutputFormat,
-    pub pretty_json: bool,
+    pub settings: Base64Settings,
 }
 
 impl Drop for Base64SessionState {
@@ -644,8 +672,10 @@ mod tests {
 
             c.set_base64_session(Base64SessionState {
                 raw_input: "SGVsbG8=".into(),
-                output_format: Base64OutputFormat::Utf8,
-                pretty_json: true,
+                settings: Base64Settings {
+                    pretty_json: true,
+                    ..Default::default()
+                },
             });
             c.lock_vault(cx);
             assert!(!c.status().unlocked);

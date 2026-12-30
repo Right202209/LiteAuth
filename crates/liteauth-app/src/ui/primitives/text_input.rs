@@ -28,9 +28,12 @@ pub struct TextInputOptions {
     pub placeholder: SharedString,
     pub masked: bool,
     pub sensitive: bool,
+    /// Wipe stored text on replacement and drop without disabling clipboard shortcuts.
+    pub zeroize_content: bool,
     pub multiline: bool,
     pub monospace: bool,
     pub max_chars: Option<usize>,
+    pub max_bytes: Option<usize>,
 }
 
 /// Pure-GPUI MD3 text input with full `EntityInputHandler` IME support, CJK grapheme navigation,
@@ -52,7 +55,7 @@ pub struct TextInput {
 
 impl Drop for TextInput {
     fn drop(&mut self) {
-        if self.options.sensitive {
+        if self.options.sensitive || self.options.zeroize_content {
             self.content.zeroize();
         }
     }
@@ -81,6 +84,28 @@ impl TextInput {
         self.palette = palette;
     }
 
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
+        self.options.placeholder = placeholder.into();
+    }
+
+    pub fn set_max_bytes(&mut self, limit: Option<usize>) {
+        self.options.max_bytes = limit;
+    }
+
+    fn exceeded_limit(&self, range: &Range<usize>, inserted: &str) -> Option<usize> {
+        let removed = &self.content[range.clone()];
+        if let Some(limit) = self.options.max_bytes {
+            let next = self.content.len() - removed.len() + inserted.len();
+            if next > limit && next >= self.content.len() {
+                return Some(limit);
+            }
+        }
+        self.options.max_chars.filter(|&limit| {
+            self.content.chars().count() - removed.chars().count() + inserted.chars().count()
+                > limit
+        })
+    }
+
     pub fn text(&self) -> &str {
         &self.content
     }
@@ -94,7 +119,7 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        if self.options.sensitive {
+        if self.options.sensitive || self.options.zeroize_content {
             self.content.zeroize();
         }
         self.content = text.into();
@@ -108,7 +133,7 @@ impl TextInput {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.options.sensitive {
+        if self.options.sensitive || self.options.zeroize_content {
             self.content.zeroize();
         }
         self.content.clear();
@@ -539,14 +564,9 @@ impl EntityInputHandler for TextInput {
             new_text.replace(['\r', '\n'], "")
         });
 
-        if let Some(limit) = self.options.max_chars {
-            let removed_chars = self.content[range.clone()].chars().count();
-            let current_chars = self.content.chars().count();
-            let added_chars = sanitized.chars().count();
-            if current_chars - removed_chars + added_chars > limit {
-                cx.emit(TextInputEvent::MaxLengthExceeded { limit });
-                return;
-            }
+        if let Some(limit) = self.exceeded_limit(&range, &sanitized) {
+            cx.emit(TextInputEvent::MaxLengthExceeded { limit });
+            return;
         }
 
         let mut next = String::with_capacity(self.content.len() + sanitized.len());
@@ -554,7 +574,7 @@ impl EntityInputHandler for TextInput {
         next.push_str(&sanitized);
         next.push_str(&self.content[range.end..]);
 
-        if self.options.sensitive {
+        if self.options.sensitive || self.options.zeroize_content {
             self.content.zeroize();
         }
         self.content = next;
@@ -587,21 +607,16 @@ impl EntityInputHandler for TextInput {
             new_text.replace(['\r', '\n'], "")
         });
 
-        if let Some(limit) = self.options.max_chars {
-            let removed_chars = self.content[range.clone()].chars().count();
-            let current_chars = self.content.chars().count();
-            let added_chars = sanitized.chars().count();
-            if current_chars - removed_chars + added_chars > limit {
-                cx.emit(TextInputEvent::MaxLengthExceeded { limit });
-                return;
-            }
+        if let Some(limit) = self.exceeded_limit(&range, &sanitized) {
+            cx.emit(TextInputEvent::MaxLengthExceeded { limit });
+            return;
         }
 
         let mut next = String::with_capacity(self.content.len() + sanitized.len());
         next.push_str(&self.content[..range.start]);
         next.push_str(&sanitized);
         next.push_str(&self.content[range.end..]);
-        if self.options.sensitive {
+        if self.options.sensitive || self.options.zeroize_content {
             self.content.zeroize();
         }
         self.content = next;
@@ -968,9 +983,11 @@ mod tests {
                     placeholder: "输入内容".into(),
                     masked: false,
                     sensitive: true,
+                    zeroize_content: false,
                     multiline: false,
                     monospace: false,
                     max_chars: None,
+                    max_bytes: None,
                 },
                 palette,
                 cx,

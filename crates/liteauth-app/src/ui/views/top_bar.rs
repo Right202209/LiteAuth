@@ -60,7 +60,7 @@ pub fn render_top_bar(props: TopBarProps, callbacks: TopBarCallbacks) -> impl In
 
     let title_label = match props.active_view {
         AppView::Authenticator => "LiteAuth",
-        AppView::Base64 => "Base64 解码",
+        AppView::Base64 => "Base64 编解码",
     };
 
     div()
@@ -225,7 +225,7 @@ pub fn render_top_bar_menus(
             .child(view_menu_item(
                 "view-switch-b64",
                 "icons/code.svg",
-                "Base64 解码",
+                "Base64 编解码",
                 props.active_view == AppView::Base64,
                 palette,
                 move |ev, window, cx| {

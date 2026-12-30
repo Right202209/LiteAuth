@@ -1215,8 +1215,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::app_controller::{Base64Mode, Base64Settings};
     use gpui::{AppContext, TestAppContext};
-    use liteauth_core::base64::Base64DecodeResult;
+    use liteauth_core::base64::{Base64Alphabet, Base64DecodeResult};
     use liteauth_core::otp::{OtpAlgorithm, OtpType};
     use liteauth_core::state::AppState;
     use liteauth_core::system::clipboard::{ClipboardBackend, InMemoryClipboardBackend};
@@ -1309,13 +1310,7 @@ mod tests {
 
                 cb.set_text("SGVsbG8sIEdQVUkh").unwrap();
                 win.base64_view.update(cx, |b64, cx| {
-                    b64.sync_from_controller_session(cx);
-                });
-                controller.update(cx, |c, _| {
-                    c.set_base64_session(crate::app_controller::Base64SessionState {
-                        raw_input: "SGVsbG8sIEdQVUkh".into(),
-                        ..Default::default()
-                    });
+                    b64.paste_from_clipboard(cx);
                 });
                 win.switch_view(AppView::Authenticator, window, cx);
                 assert!(controller.read(cx).is_clock_active());
@@ -1325,6 +1320,147 @@ mod tests {
                     Base64DecodeResult::Ok(ok) if ok.text == "Hello, GPUI!"
                 ));
             });
+        });
+    }
+
+    #[gpui::test]
+    fn main_window_base64_encode_copy_restores_session_and_clears_on_lock(cx: &mut TestAppContext) {
+        let (_dir, state, cb) = make_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+        let view = visual_cx.update(|window, app| {
+            let view = main_win.update(app, |win, cx| {
+                win.switch_view(AppView::Base64, window, cx);
+                win.base64_view()
+            });
+            view.update(app, |b64, cx| b64.set_mode(Base64Mode::Encode, cx));
+            let input = view.read(app).input_entity();
+            input.update(app, |input, cx| input.focus(window, cx));
+            view
+        });
+        visual_cx.run_until_parked();
+        visual_cx.simulate_keystrokes("~ ~ ~ ?");
+
+        visual_cx.update(|window, app| {
+            view.update(app, |b64, cx| {
+                assert_eq!(b64.input_entity().read(cx).text(), "~~~?");
+                assert_eq!(b64.encoded_output(), Some("fn5+Pw=="));
+                b64.set_alphabet(Base64Alphabet::UrlSafe, cx);
+                b64.toggle_padding(cx);
+            });
+            main_win.update(app, |win, cx| {
+                win.switch_view(AppView::Authenticator, window, cx)
+            });
+        });
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|window, app| {
+            main_win.update(app, |win, cx| {
+                assert_eq!(win.active_view(), AppView::Authenticator);
+                win.switch_view(AppView::Base64, window, cx);
+                assert_eq!(win.active_view(), AppView::Base64);
+            });
+            let session = controller.read(app).base64_session();
+            assert_eq!(session.raw_input, "~~~?");
+            assert_eq!(session.settings.mode, Base64Mode::Encode);
+            assert_eq!(session.settings.alphabet, Base64Alphabet::UrlSafe);
+            assert!(!session.settings.padded);
+            view.update(app, |b64, cx| {
+                assert_eq!(b64.input_entity().read(cx).text(), "~~~?");
+                assert_eq!(b64.encoded_output(), Some("fn5-Pw"));
+                b64.copy_full_output(cx);
+            });
+            assert_eq!(cb.get_text().unwrap().as_deref(), Some("fn5-Pw"));
+            controller.update(app, |c, cx| c.lock_vault(cx));
+        });
+
+        visual_cx.update(|_, app| {
+            let b64 = view.read(app);
+            let controller = controller.read(app);
+            assert!(!controller.status().unlocked);
+            assert_eq!(main_win.read(app).active_view(), AppView::Authenticator);
+            assert!(controller.base64_session().raw_input.is_empty());
+            assert_eq!(
+                controller.base64_session().settings,
+                Base64Settings::default()
+            );
+            assert!(b64.input_entity().read(app).is_empty());
+            assert_eq!(b64.encoded_output(), None);
+        });
+    }
+
+    #[gpui::test]
+    fn main_window_base64_pending_work_cannot_overwrite_new_mode_or_locked_view(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, state, cb) = make_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+        // 64 KiB exceeds the view's debounce threshold and decodes to known ASCII.
+        let raw = "QUJD".repeat(16 * 1024);
+        let decoded = "ABC".repeat(16 * 1024);
+        cb.set_text(&raw).unwrap();
+        let view = visual_cx.update(|window, app| {
+            let view = main_win.update(app, |win, cx| {
+                win.switch_view(AppView::Base64, window, cx);
+                win.base64_view()
+            });
+            view.update(app, |b64, cx| {
+                b64.set_mode(Base64Mode::Encode, cx);
+                b64.paste_from_clipboard(cx);
+                assert_eq!(b64.input_entity().read(cx).text(), raw);
+                assert_eq!(b64.encoded_output(), None);
+            });
+            view
+        });
+        // Stagger the jobs across the 150 ms debounce so the stale result cannot be hidden
+        // by the newer job finishing in the same scheduler drain.
+        let stagger = Duration::from_millis(100);
+        visual_cx.run_until_parked();
+        visual_cx.executor().advance_clock(stagger);
+        visual_cx.update(|_, app| {
+            view.update(app, |b64, cx| {
+                assert_eq!(b64.encoded_output(), None);
+                b64.set_mode(Base64Mode::Decode, cx);
+            });
+        });
+        visual_cx.executor().advance_clock(stagger);
+        visual_cx.update(|window, app| {
+            assert_eq!(view.read(app).encoded_output(), None);
+            main_win.update(app, |win, cx| {
+                win.switch_view(AppView::Authenticator, window, cx);
+                win.switch_view(AppView::Base64, window, cx);
+            });
+        });
+        visual_cx.executor().advance_clock(Duration::from_secs(1));
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_, app| {
+            view.update(app, |b64, cx| {
+                assert!(
+                    matches!(b64.decode_result(), Base64DecodeResult::Ok(ok) if ok.text == decoded)
+                );
+                assert_eq!(b64.encoded_output(), None);
+                b64.copy_full_output(cx);
+                assert_eq!(cb.get_text().unwrap().as_deref(), Some(decoded.as_str()));
+                b64.set_mode(Base64Mode::Encode, cx);
+                assert_eq!(b64.encoded_output(), None);
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, app| controller.update(app, |c, cx| c.lock_vault(cx)));
+        visual_cx.executor().advance_clock(Duration::from_secs(1));
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_, app| {
+            assert!(!controller.read(app).status().unlocked);
+            assert!(controller.read(app).base64_session().raw_input.is_empty());
+            let b64 = view.read(app);
+            assert!(b64.input_entity().read(app).is_empty());
+            assert!(matches!(b64.decode_result(), Base64DecodeResult::Empty));
+            assert_eq!(b64.encoded_output(), None);
         });
     }
 
@@ -1379,6 +1515,43 @@ mod tests {
                     .is_some_and(|msg| msg.contains("超过 1 MB 上限")),
                 "expected oversized toast, got {toast:?}"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn main_window_base64_encode_rejects_oversized_multibyte_paste(cx: &mut TestAppContext) {
+        let (_dir, state, cb) = make_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+        let oversized = "你".repeat(liteauth_core::base64::MAX_BASE64_ENCODE_BYTES / 3 + 1);
+        cb.set_text("f").unwrap();
+        visual_cx.update(|window, app| {
+            let view = main_win.update(app, |win, cx| {
+                win.switch_view(AppView::Base64, window, cx);
+                win.base64_view()
+            });
+            view.update(app, |b64, cx| {
+                b64.set_mode(Base64Mode::Encode, cx);
+                b64.paste_from_clipboard(cx);
+                cb.set_text(&oversized).unwrap();
+                b64.paste_from_clipboard(cx);
+                assert_eq!(b64.encoded_output(), Some("Zg=="));
+            });
+            app.write_to_clipboard(gpui::ClipboardItem::new_string(oversized));
+            view.read(app).input_entity().update(app, |ti, cx| {
+                ti.paste_from_clipboard_for_test(window, cx);
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, app| {
+            let main = main_win.read(app);
+            let view = main.base64_view().read(app);
+            assert_eq!(view.input_entity().read(app).text(), "f");
+            assert_eq!(view.encoded_output(), Some("Zg=="));
+            assert!(main
+                .toast_message()
+                .is_some_and(|msg| msg.contains("UTF-8 字节")));
         });
     }
 
