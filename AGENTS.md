@@ -13,11 +13,17 @@ Windows / Linux 轻量级本地 2FA 桌面客户端（100% 纯 Rust + GPUI 实�
 
 ```text
 Cargo.toml                        # 根目录 Cargo Workspace 与统一依赖/Release 配置
+.github/workflows/
+  ci.yml                          # 自动检查与手动 CI（可选打包）
+  build.yml                       # 供 CI 和 Release 共用的 Windows / Linux 检查、构建与打包
+  release.yml                     # 按版本标签构建并发布 GitHub Release
 docs/
   PRD.md                          # 产品需求文档（唯一事实来源）
   archive/PRD_v0.md               # 历史方案参考稿（非当前实现基线）
 packaging/
+  linux/package.sh                # Linux DEB / RPM / tar.gz 打包脚本
   linux/liteauth.desktop          # Linux 桌面入口文件
+  windows/package.ps1             # Windows EXE / ZIP 打包脚本
 crates/
   liteauth-core/                  # 纯无头核心库（零 GUI 依赖）
     src/

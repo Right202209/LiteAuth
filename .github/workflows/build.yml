@@ -1,73 +1,45 @@
 name: Build LiteAuth
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build (defaults to the triggering ref)
+        type: string
+      package:
+        description: Build and upload release packages after checks
+        type: boolean
+        required: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build-windows:
-    name: Test & Build Windows Binary
-    runs-on: windows-latest
+  build:
+    name: ${{ matrix.platform }} x64
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-latest
+            features: ''
+          - platform: linux
+            runner: ubuntu-24.04
+            features: liteauth-app/wayland,liteauth-app/x11
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Checkout repository
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Format, clippy & tests
-        run: |
-          cargo fmt --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
-
-      - name: Build release binary
-        run: cargo build --release -p liteauth-app
-
-      - name: Package Windows portable archive
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
-          Copy-Item target/release/liteauth.exe dist/windows/liteauth.exe
-          Compress-Archive -Path dist/windows/liteauth.exe -DestinationPath dist/windows/liteauth-windows-x64.zip -Force
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: liteauth-windows-x64
-          path: |
-            dist/windows/liteauth.exe
-            dist/windows/liteauth-windows-x64.zip
-          if-no-files-found: error
-
-  build-linux:
-    name: Test & Build Linux Packages
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install Linux graphics & packaging dependencies
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -84,86 +56,58 @@ jobs:
             libdbus-1-dev \
             libssl-dev \
             pkg-config \
-            cmake \
-            rpm
+            cmake
 
-      - name: Setup Rust stable
+      - name: Set up Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ inputs.package && 'package' || 'checks' }}
 
-      - name: Format, clippy & tests (Wayland + X11)
+      - name: Check formatting, lint and run tests
+        env:
+          CARGO_FEATURES: ${{ matrix.features }}
         run: |
-          cargo fmt --check
-          cargo clippy --workspace --all-targets --features liteauth-app/x11 -- -D warnings
-          cargo test --workspace --features liteauth-app/x11
+          args=()
+          if [[ -n "$CARGO_FEATURES" ]]; then
+            args+=(--features "$CARGO_FEATURES")
+          fi
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets "${args[@]}" -- -D warnings
+          cargo test --locked --workspace "${args[@]}"
 
-      - name: Build release binary (Wayland + X11)
-        run: cargo build --release -p liteauth-app --features wayland,x11
-
-      - name: Package Linux DEB, RPM & tarball
+      - name: Build release binary
+        if: inputs.package
+        env:
+          CARGO_FEATURES: ${{ matrix.features }}
         run: |
-          cargo install cargo-deb cargo-generate-rpm --locked
-          cargo deb -p liteauth-app --no-build --no-strip
-          cargo generate-rpm -p crates/liteauth-app
-          mkdir -p dist/linux
-          cp target/release/liteauth dist/linux/liteauth
-          tar -czf dist/linux/liteauth-linux-x64.tar.gz -C target/release liteauth
-          cp target/debian/*.deb dist/linux/
-          cp target/generate-rpm/*.rpm dist/linux/
+          args=()
+          if [[ -n "$CARGO_FEATURES" ]]; then
+            args+=(--features "$CARGO_FEATURES")
+          fi
+          cargo build --locked --release -p liteauth-app "${args[@]}"
 
-      - name: Upload Linux artifacts
+      - name: Package Windows portable archive
+        if: inputs.package && matrix.platform == 'windows'
+        shell: pwsh
+        run: ./packaging/windows/package.ps1
+
+      - name: Package Linux DEB, RPM and tarball
+        if: inputs.package && matrix.platform == 'linux'
+        run: |
+          sudo apt-get install -y dpkg-dev
+          cargo install cargo-deb --version 3.8.0 --locked
+          cargo install cargo-generate-rpm --version 0.21.1 --locked
+          bash packaging/linux/package.sh
+
+      - name: Upload packages
+        if: inputs.package
         uses: actions/upload-artifact@v4
         with:
-          name: liteauth-linux-x64
-          path: |
-            dist/linux/liteauth
-            dist/linux/liteauth-linux-x64.tar.gz
-            dist/linux/*.deb
-            dist/linux/*.rpm
+          name: liteauth-${{ matrix.platform }}-x64
+          path: dist/${{ matrix.platform }}/
           if-no-files-found: error
-
-  release:
-    name: Publish GitHub Release
-    needs: [build-windows, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: liteauth-windows-x64
-          path: release-assets/windows
-
-      - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: liteauth-linux-x64
-          path: release-assets/linux
-
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          shopt -s globstar nullglob
-          TAG="${GITHUB_REF#refs/tags/}"
-          FILES=(
-            release-assets/windows/**/*.exe
-            release-assets/windows/**/*.zip
-            release-assets/linux/**/*.deb
-            release-assets/linux/**/*.rpm
-            release-assets/linux/**/*.tar.gz
-          )
-          if [ ${#FILES[@]} -eq 0 ]; then
-            echo "No release assets found" >&2
-            exit 1
-          fi
-          gh release create "$TAG" "${FILES[@]}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "LiteAuth $TAG" \
-            --generate-notes

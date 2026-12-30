@@ -60,14 +60,14 @@ section = "utility"
 priority = "optional"
 assets = [
   ["target/release/liteauth", "usr/bin/liteauth", "755"],
-  ["packaging/linux/liteauth.desktop", "usr/share/applications/liteauth.desktop", "644"],
-  ["crates/liteauth-app/assets/icons/128x128.png", "usr/share/icons/hicolor/128x128/apps/liteauth.png", "644"],
+  ["../../packaging/linux/liteauth.desktop", "usr/share/applications/liteauth.desktop", "644"],
+  ["assets/icons/128x128.png", "usr/share/icons/hicolor/128x128/apps/liteauth.png", "644"],
 ]
 
 [package.metadata.generate-rpm]
 name = "liteauth"
 assets = [
   { source = "target/release/liteauth", dest = "/usr/bin/liteauth", mode = "755" },
-  { source = "packaging/linux/liteauth.desktop", dest = "/usr/share/applications/liteauth.desktop", mode = "644" },
-  { source = "crates/liteauth-app/assets/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/liteauth.png", mode = "644" },
+  { source = "../../packaging/linux/liteauth.desktop", dest = "/usr/share/applications/liteauth.desktop", mode = "644" },
+  { source = "assets/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/liteauth.png", mode = "644" },
 ]

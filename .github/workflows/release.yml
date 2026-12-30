@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag (for example v0.2.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - name: Validate tag and resolve its commit
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            TAG=$GITHUB_REF_NAME
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo 'Expected a version tag such as v0.2.0 or v0.2.0-rc.1' >&2
+            exit 1
+          fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq '.sha')
+          printf 'tag=%s\ncommit=%s\n' "$TAG" "$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.resolve.outputs.commit }}
+      package: true
+
+  publish:
+    name: Publish GitHub release
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: liteauth-windows-x64
+          path: release-assets/windows
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: liteauth-linux-x64
+          path: release-assets/linux
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          BUILD_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq '.sha')
+          if [[ "$tag_commit" != "$BUILD_COMMIT" ]]; then
+            echo "Tag $TAG changed during the build" >&2
+            exit 1
+          fi
+
+          shopt -s nullglob
+          deb=(release-assets/linux/*.deb)
+          rpm=(release-assets/linux/*.rpm)
+          if (( ${#deb[@]} != 1 || ${#rpm[@]} != 1 )); then
+            echo 'Expected one DEB and one RPM package' >&2
+            exit 1
+          fi
+          files=(
+            release-assets/windows/liteauth.exe
+            release-assets/windows/liteauth-windows-x64.zip
+            release-assets/linux/liteauth-linux-x64.tar.gz
+            "${deb[0]}"
+            "${rpm[0]}"
+          )
+          for file in "${files[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "Missing or empty release asset: $file" >&2
+              exit 1
+            fi
+          done
+
+          args=()
+          if [[ "${TAG%%+*}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "LiteAuth $TAG" --generate-notes "${args[@]}" "$TAG" "${files[@]}"

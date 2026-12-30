@@ -83,16 +83,22 @@ cargo build --release -p liteauth-app
 
 ## 目录结构
 
-```text
-LiteAuth/
-├── Cargo.toml                    # 根目录 Cargo Workspace 配置
-├── docs/                         # 产品需求文档（PRD.md）与历史归档
-├── packaging/                    # Linux .desktop 打包元数据
-├── crates/
-│   ├── liteauth-core/            # 纯无头核心库（OTP / Vault / QR / Base64 / Format / System / AppState）
-│   └── liteauth-app/             # 纯 Rust GPUI 原生桌面客户端（Theme / Primitives / Views / Desktop Shell）
-└── .github/workflows/build.yml   # Windows & Linux 纯 Rust 自动测试与发布构建流水线
-```
+| 路径 | 职责 |
+| --- | --- |
+| `Cargo.toml` 和 `Cargo.lock` | Cargo Workspace、共享配置和依赖锁定 |
+| `crates/liteauth-core/` | 无 GUI 的业务逻辑，包括 OTP、Vault、QR 和 Base64 |
+| `crates/liteauth-app/` | GPUI 桌面应用、系统集成、内嵌资源和原生包元数据 |
+| `packaging/linux/` | Linux 打包脚本和桌面入口 |
+| `packaging/windows/` | Windows 便携 ZIP 打包脚本 |
+| `.github/workflows/` | CI、共享构建和 GitHub Release 工作流 |
+| `docs/` | 产品需求和历史文档 |
+
+## CI 与发布
+
+- **手动 CI**。在 GitHub 的 **Actions → CI → Run workflow** 选择分支并运行。默认在 Windows 和 Linux 上检查格式、运行 Clippy 和测试，然后构建并上传产物。取消勾选 `package` 可以只跑检查。推送到 `main` 或向 `main` 提交 PR 时也会自动运行 CI。
+- **发布**。确认根 `Cargo.toml` 的版本号和 `Cargo.lock` 已更新后，给包含新工作流和打包脚本的提交创建并推送 `v0.2.0` 形式的标签。推送标签会自动发布。对于已推送且尚未发布的标签，也可以在 **Actions → Release → Run workflow** 中填写 `tag` 来发布。
+
+手动入口需要对应的工作流已进入默认分支。发布流程使用标签对应的提交重新检查和构建，两平台通过后才创建 GitHub Release。附件包括 Windows x64 EXE 和 ZIP，以及 Linux x64 DEB、RPM 和 tar.gz。`v0.2.0-rc.1` 形式的标签会标记为预发布版本。
 
 ---
 
