@@ -810,6 +810,9 @@ impl MainWindow {
             .flex()
             .flex_col()
             .gap(px(2.0))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(context_menu_item(
                 "ctx-edit",
                 "编辑名称与备注",
@@ -904,6 +907,7 @@ fn context_menu_item(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(8.0))
@@ -1243,6 +1247,33 @@ impl Render for MainWindow {
                 )
             })
             .child(body)
+            .when(self.fab_open || self.context_menu.is_some(), |this| {
+                this.child(
+                    div()
+                        .id("main-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.fab_open = false;
+                                this.context_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.fab_open = false;
+                                this.context_menu = None;
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
             .when(
                 self.active_view == AppView::Authenticator
                     && self.modal.is_none()
@@ -1323,6 +1354,154 @@ mod tests {
             .unwrap(),
         );
         (dir, state, cb)
+    }
+
+    fn make_menu_test_state() -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        Arc<InMemoryClipboardBackend>,
+    ) {
+        let fixture = make_test_state();
+        fixture
+            .1
+            .add_account(AddAccountInput {
+                issuer: "Example".into(),
+                name: "menu-test".into(),
+                note: String::new(),
+                secret: "JBSWY3DPEHPK3PXP".into(),
+                otp_type: OtpType::Totp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap();
+        fixture.2.set_text("clipboard sentinel").unwrap();
+        fixture
+    }
+
+    #[gpui::test]
+    fn fab_menu_mouse_selection_toggle_and_outside_dismissal(cx: &mut TestAppContext) {
+        let (_dir, state, cb) = make_menu_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+        visual_cx.run_until_parked();
+        let fab = visual_cx.debug_bounds("md3-fab-btn").unwrap().center();
+        visual_cx.simulate_click(fab, gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        assert!(visual_cx.update(|_, app| main_win.read(app).fab_open));
+        visual_cx.simulate_mouse_down(fab, MouseButton::Left, gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        assert!(
+            visual_cx.update(|_, app| main_win.read(app).fab_open),
+            "mousedown prematurely dismissed FAB"
+        );
+        visual_cx.simulate_mouse_up(fab, MouseButton::Left, gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        assert!(!visual_cx.update(|_, app| main_win.read(app).fab_open));
+
+        for selector in ["fab-item-0", "fab-item-1", "fab-item-2", "fab-item-4"] {
+            visual_cx.simulate_click(fab, gpui::Modifiers::none());
+            visual_cx.run_until_parked();
+            let position = visual_cx.debug_bounds(selector).unwrap().center();
+            visual_cx.simulate_mouse_down(position, MouseButton::Left, gpui::Modifiers::none());
+            visual_cx.run_until_parked();
+            assert!(
+                visual_cx.update(|_, app| main_win.read(app).fab_open),
+                "mousedown removed {selector}"
+            );
+            visual_cx.simulate_mouse_up(position, MouseButton::Left, gpui::Modifiers::none());
+            visual_cx.run_until_parked();
+            visual_cx.update(|window, app| {
+                assert!(
+                    matches!(main_win.read(app).modal, Some(ModalInstance::Add { .. })),
+                    "selection did not open {selector}"
+                );
+                assert!(!main_win.read(app).fab_open);
+                main_win.update(app, |win, cx| win.close_modal(window, cx));
+            });
+            visual_cx.run_until_parked();
+        }
+        visual_cx.simulate_click(fab, gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.simulate_click(gpui::point(px(40.0), px(100.0)), gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        assert!(!visual_cx.update(|_, app| main_win.read(app).fab_open));
+        assert!(cb
+            .get_text()
+            .unwrap()
+            .is_some_and(|text| text == "clipboard sentinel"));
+    }
+
+    #[gpui::test]
+    fn account_menu_mouse_selection_and_outside_dismissal_do_not_copy_otp(cx: &mut TestAppContext) {
+        let (_dir, state, cb) = make_menu_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (main_win, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller.clone(), window, cx));
+        for selector in ["ctx-edit", "ctx-reveal", "ctx-delete", "ctx-pin"] {
+            visual_cx.update(|_, app| {
+                let account = controller.read(app).accounts()[0].clone();
+                main_win.update(app, |win, cx| {
+                    win.context_menu = Some(ContextMenuState {
+                        account,
+                        position: gpui::point(px(30.0), px(70.0)),
+                    });
+                    cx.notify();
+                });
+            });
+            visual_cx.run_until_parked();
+            let position = visual_cx.debug_bounds(selector).unwrap().center();
+            visual_cx.simulate_mouse_down(position, MouseButton::Left, gpui::Modifiers::none());
+            visual_cx.run_until_parked();
+            assert!(
+                visual_cx.update(|_, app| main_win.read(app).context_menu.is_some()),
+                "mousedown removed {selector}"
+            );
+            visual_cx.simulate_mouse_up(position, MouseButton::Left, gpui::Modifiers::none());
+            visual_cx.run_until_parked();
+            visual_cx.update(|window, app| {
+                let win = main_win.read(app);
+                assert!(win.context_menu.is_none());
+                match selector {
+                    "ctx-edit" | "ctx-reveal" => {
+                        assert!(matches!(win.modal, Some(ModalInstance::Edit { .. })))
+                    }
+                    "ctx-delete" => assert!(matches!(win.modal, Some(ModalInstance::Delete(_)))),
+                    "ctx-pin" => assert!(controller.read(app).accounts()[0].pinned),
+                    _ => unreachable!(),
+                }
+                main_win.update(app, |win, cx| win.close_modal(window, cx));
+            });
+            visual_cx.run_until_parked();
+            assert!(cb
+                .get_text()
+                .unwrap()
+                .is_some_and(|text| text == "clipboard sentinel"));
+        }
+        visual_cx.update(|_, app| {
+            let account = controller.read(app).accounts()[0].clone();
+            main_win.update(app, |win, cx| {
+                win.context_menu = Some(ContextMenuState {
+                    account,
+                    position: gpui::point(px(30.0), px(70.0)),
+                });
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        let width = visual_cx.update(|window, _| window.viewport_size().width);
+        visual_cx.simulate_click(
+            gpui::point(width - px(40.0), px(100.0)),
+            gpui::Modifiers::none(),
+        );
+        visual_cx.run_until_parked();
+        assert!(visual_cx.update(|_, app| main_win.read(app).context_menu.is_none()));
+        assert!(cb
+            .get_text()
+            .unwrap()
+            .is_some_and(|text| text == "clipboard sentinel"));
     }
 
     #[gpui::test]

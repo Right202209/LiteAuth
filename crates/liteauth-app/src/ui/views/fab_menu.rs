@@ -1,4 +1,6 @@
-use gpui::{div, prelude::*, px, App, ClickEvent, ElementId, IntoElement, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, App, ClickEvent, ElementId, IntoElement, MouseButton, SharedString, Window,
+};
 
 use crate::theme::ThemePalette;
 use crate::ui::primitives::icon::render_icon;
@@ -68,7 +70,10 @@ pub fn fab_menu_overlay(
             .bg(palette.surface_elevated)
             .border_1()
             .border_color(palette.divider)
-            .shadow_lg();
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
         for (idx, &(action, icon_path, label)) in FAB_ITEMS.iter().enumerate() {
             let cb = on_select.clone();
@@ -77,6 +82,7 @@ pub fn fab_menu_overlay(
                     .id(ElementId::Name(SharedString::from(format!(
                         "fab-item-{idx}"
                     ))))
+                    .debug_selector(move || format!("fab-item-{idx}"))
                     .flex()
                     .items_center()
                     .gap(px(10.0))
@@ -104,6 +110,7 @@ pub fn fab_menu_overlay(
     stack.child(
         div()
             .id("md3-fab-btn")
+            .debug_selector(|| "md3-fab-btn".into())
             .flex()
             .items_center()
             .justify_center()
@@ -111,8 +118,11 @@ pub fn fab_menu_overlay(
             .rounded(px(16.0))
             .bg(palette.primary_container)
             .shadow_md()
+            .occlude()
             .cursor_pointer()
             .hover(move |s| s.bg(palette.primary))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_click(move |ev, window, cx| {
                 cx.stop_propagation();
                 on_toggle(ev, window, cx);
