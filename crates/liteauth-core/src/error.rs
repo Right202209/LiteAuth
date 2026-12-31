@@ -13,6 +13,7 @@ pub enum ErrorCode {
     InvalidUri,
     InvalidMigrationData,
     QrDecodeFailed,
+    ClipboardImportEmpty,
     QrEncodeFailed,
     VaultLocked,
     WrongPassword,
@@ -49,6 +50,9 @@ pub enum LiteAuthError {
 
     #[error("Failed to decode QR code: {0}")]
     QrDecodeFailed(String),
+
+    #[error("Clipboard does not contain an authenticator link or QR image")]
+    ClipboardImportEmpty,
 
     #[error("Failed to generate QR code: {0}")]
     QrEncodeFailed(String),
@@ -89,6 +93,7 @@ impl LiteAuthError {
             Self::InvalidUri(_) => ErrorCode::InvalidUri,
             Self::InvalidMigrationData(_) => ErrorCode::InvalidMigrationData,
             Self::QrDecodeFailed(_) => ErrorCode::QrDecodeFailed,
+            Self::ClipboardImportEmpty => ErrorCode::ClipboardImportEmpty,
             Self::QrEncodeFailed(_) => ErrorCode::QrEncodeFailed,
             Self::VaultLocked => ErrorCode::VaultLocked,
             Self::WrongPassword => ErrorCode::WrongPassword,

@@ -31,9 +31,9 @@ const FAB_ITEMS: &[(FabAction, &str, &str)] = &[
     (
         FabAction::Add(AddMode::Qr),
         "icons/qr.svg",
-        "图片 / 剪贴板扫码",
+        "图片 / 剪贴板添加",
     ),
-    (FabAction::ScreenSnip, "icons/crop.svg", "屏幕截屏扫码"),
+    (FabAction::ScreenSnip, "icons/crop.svg", "截图扫码添加"),
     (
         FabAction::Add(AddMode::Batch),
         "icons/import.svg",

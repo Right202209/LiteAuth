@@ -131,6 +131,7 @@ pub fn format_error_message(err: &IpcError) -> String {
         ErrorCode::InvalidUri => "无法解析该 otpauth:// 链接，请检查格式",
         ErrorCode::InvalidMigrationData => "无法解析 Google Authenticator 迁移数据",
         ErrorCode::QrDecodeFailed => "未能从图片中识别到有效的 2FA 二维码",
+        ErrorCode::ClipboardImportEmpty => "请先复制 2FA 二维码图片或 otpauth 链接",
         ErrorCode::QrEncodeFailed => "生成二维码失败",
         ErrorCode::VaultLocked => "应用已锁定，请先解锁",
         ErrorCode::WrongPassword => "密码错误，请重试",

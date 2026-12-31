@@ -208,6 +208,42 @@ pub fn apply_always_on_top(window: &Window, always_on_top: bool) {
     }
 }
 
+pub(crate) fn hide_main_for_snip(window: &Window) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
+        let Some(hwnd) = extract_win32_hwnd(window) else {
+            return false;
+        };
+        unsafe {
+            ShowWindow(hwnd as _, SW_HIDE);
+            IsWindowVisible(hwnd as _) == 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.minimize_window();
+        true
+    }
+}
+
+pub(crate) fn restore_main_after_snip(window: &Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = extract_win32_hwnd(window) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
+        unsafe {
+            ShowWindow(hwnd as _, SW_SHOW);
+        }
+    }
+    window.activate_window();
+}
+
+#[cfg(windows)]
+pub(crate) fn clipboard_sequence_number() -> u32 {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 #[cfg(windows)]
 fn normalize_tray_coords_to_logical(anchor: RectI32, cursor: (i32, i32)) -> (RectI32, (i32, i32)) {
     use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};

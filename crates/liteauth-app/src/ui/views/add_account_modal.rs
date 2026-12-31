@@ -9,6 +9,7 @@ use liteauth_core::vault::model::{AddAccountInput, SkippedImportItem};
 use zeroize::Zeroizing;
 
 use crate::app_controller::AppController;
+use crate::desktop::clipboard_import::recognize_clipboard;
 use crate::desktop::file_dialog::{pick_backup_file_bytes, pick_qr_image_bytes};
 use crate::theme::ThemePalette;
 use crate::ui::primitives::button::{md_button, ButtonVariant};
@@ -48,6 +49,7 @@ pub struct AddAccountModal {
     backup_pass_input: Entity<TextInput>,
     replace_existing: bool,
     busy: bool,
+    closed: bool,
     error: Option<String>,
 }
 
@@ -227,11 +229,14 @@ impl AddAccountModal {
             backup_pass_input,
             replace_existing: false,
             busy: false,
+            closed: false,
             error: None,
         }
     }
 
     pub fn clear_sensitive(&mut self, cx: &mut Context<Self>) {
+        self.closed = true;
+        self.busy = false;
         self.secret_input.update(cx, |i, cx| i.clear(cx));
         self.uri_input.update(cx, |i, cx| i.clear(cx));
         self.backup_pass_input.update(cx, |i, cx| i.clear(cx));
@@ -245,6 +250,9 @@ impl AddAccountModal {
         skipped: Vec<SkippedImportItem>,
         cx: &mut Context<Self>,
     ) {
+        if self.closed {
+            return;
+        }
         self.error = None;
         self.parse_skipped = skipped;
         self.submit_skipped.clear();
@@ -375,16 +383,22 @@ impl AddAccountModal {
         cx.spawn(async move |this, cx| {
             let picked = pick_qr_image_bytes().await;
             let outcome = match picked {
-                Ok(Some(bytes)) => Some(
-                    cx.background_executor()
-                        .spawn(async move { core_state.decode_qr_image_bytes(&bytes) })
-                        .await
-                        .map_err(|err| format_error_message(&err)),
-                ),
+                Ok(Some(bytes)) => {
+                    let bytes = Zeroizing::new(bytes);
+                    Some(
+                        cx.background_executor()
+                            .spawn(async move { core_state.decode_qr_image_bytes(&bytes) })
+                            .await
+                            .map_err(|err| format_error_message(&err)),
+                    )
+                }
                 Ok(None) => None,
                 Err(err) => Some(Err(err.user_message())),
             };
             let _ = this.update(cx, |modal, cx| {
+                if modal.closed {
+                    return;
+                }
                 modal.busy = false;
                 if let Some(res) = outcome {
                     match res {
@@ -398,21 +412,25 @@ impl AddAccountModal {
         .detach();
     }
 
-    fn decode_clipboard_qr(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn is_qr_mode(&self) -> bool {
+        self.mode == AddMode::Qr
+    }
+
+    pub(crate) fn decode_clipboard_qr(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.error = None;
         cx.notify();
-        let core_state = self.controller.read(cx).core_state();
+        let task = recognize_clipboard(self.controller.read(cx).core_state(), cx);
 
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { core_state.decode_qr_from_clipboard() })
-                .await;
+            let res = task.await;
             let _ = this.update(cx, |modal, cx| {
+                if modal.closed {
+                    return;
+                }
                 modal.busy = false;
                 match res {
                     Ok(items) => modal.apply_parsed_previews(items, Vec::new(), cx),
@@ -603,7 +621,7 @@ impl Render for AddAccountModal {
             &[
                 (AddMode::Manual, "手动"),
                 (AddMode::Uri, "链接"),
-                (AddMode::Qr, "扫码"),
+                (AddMode::Qr, "图片"),
                 (AddMode::Batch, "批量"),
             ],
             self.mode,
@@ -824,7 +842,9 @@ impl AddAccountModal {
                 div()
                     .text_size(px(12.0))
                     .text_color(palette.text_secondary)
-                    .child("可选择本地二维码图片（PNG/JPEG/BMP/WebP），或直接识别系统剪贴板中的二维码截图。"),
+                    .child(
+                        "支持 PNG、JPEG、BMP、WebP 图片，也可从剪贴板识别二维码或 otpauth 链接。",
+                    ),
             )
             .child(md_button(
                 "add-qr-pick-file",
@@ -840,7 +860,7 @@ impl AddAccountModal {
             ))
             .child(md_button(
                 "add-qr-clipboard",
-                "识别剪贴板二维码图片 (Ctrl+V)",
+                "识别剪贴板二维码或链接 (Ctrl+V)",
                 ButtonVariant::Secondary,
                 self.busy,
                 palette,

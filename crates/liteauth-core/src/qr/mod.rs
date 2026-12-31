@@ -3,7 +3,7 @@ use image::{DynamicImage, GrayImage, ImageFormat, RgbaImage};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{LiteAuthError, Result};
 use crate::otp::migration::parse_migration_uri;
@@ -78,19 +78,32 @@ pub fn decode_qr_from_image_bytes(bytes: &[u8]) -> Result<Vec<String>> {
     let img = reader
         .decode()
         .map_err(|_| LiteAuthError::QrDecodeFailed("Unsupported or invalid image format".into()))?;
-    decode_qr_from_dynamic_image(&img)
+    decode_dynamic_image_and_clear(img)
 }
 
 /// Decodes QR payloads from raw RGBA8 pixels (e.g., clipboard image or screen capture).
 pub fn decode_qr_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<String>> {
+    let mut rgba = Zeroizing::new(rgba);
     if width == 0 || height == 0 || width > MAX_QR_IMAGE_DIM || height > MAX_QR_IMAGE_DIM {
         return Err(LiteAuthError::QrDecodeFailed(
             "RGBA image dimensions out of bounds".into(),
         ));
     }
-    let img = RgbaImage::from_raw(width, height, rgba)
+    let expected_len = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|bytes| *bytes <= MAX_QR_DECODE_ALLOC)
+        .ok_or_else(|| {
+            LiteAuthError::QrDecodeFailed("Clipboard image exceeds memory limit".into())
+        })?;
+    if rgba.len() as u64 != expected_len {
+        return Err(LiteAuthError::QrDecodeFailed(
+            "Clipboard image dimensions are invalid".into(),
+        ));
+    }
+    let img = RgbaImage::from_raw(width, height, std::mem::take(&mut *rgba))
         .ok_or_else(|| LiteAuthError::QrDecodeFailed("Invalid RGBA image dimensions".into()))?;
-    decode_qr_from_dynamic_image(&DynamicImage::ImageRgba8(img))
+    decode_dynamic_image_and_clear(DynamicImage::ImageRgba8(img))
 }
 
 /// Crops a region from a PNG image buffer and decodes any QR codes inside it.
@@ -116,7 +129,10 @@ pub fn decode_qr_from_cropped_png(png_bytes: &[u8], region: &ScreenRegion) -> Re
         ));
     }
     let cropped = img.crop_imm(region.x, region.y, crop_w, crop_h);
-    decode_qr_from_dynamic_image(&cropped)
+    let result = decode_dynamic_image_and_clear(cropped);
+    let mut capture_bytes = img.into_bytes();
+    capture_bytes.zeroize();
+    result
 }
 
 /// Parses one or more decoded QR payloads (`otpauth://` or `otpauth-migration://`) into accounts.
@@ -140,17 +156,33 @@ pub fn parse_qr_payloads_to_accounts(payloads: &[String]) -> Result<Vec<ParsedOt
 }
 
 fn decode_qr_from_dynamic_image(img: &DynamicImage) -> Result<Vec<String>> {
-    let gray: GrayImage = img.to_luma8();
-    let mut prepared = rqrr::PreparedImage::prepare(gray);
-    let grids = prepared.detect_grids();
-
-    let mut payloads = Vec::new();
-    for grid in grids {
-        if let Ok((_meta, content)) = grid.decode() {
-            if !content.is_empty() {
-                payloads.push(content);
-            }
-        }
+    let gray = SensitiveGrayImage(img.to_luma8());
+    let mut payloads = decode_qr_candidate(&gray.0);
+    if payloads.is_empty() && gray.0.width().max(gray.0.height()) <= 2_048 {
+        let enlarged = SensitiveGrayImage(image::imageops::resize(
+            &gray.0,
+            gray.0.width().saturating_mul(2).min(MAX_QR_IMAGE_DIM),
+            gray.0.height().saturating_mul(2).min(MAX_QR_IMAGE_DIM),
+            image::imageops::FilterType::Nearest,
+        ));
+        payloads = decode_qr_candidate(&enlarged.0);
+    }
+    if payloads.is_empty() {
+        let rotated = SensitiveGrayImage(image::imageops::rotate90(&gray.0));
+        payloads = decode_qr_candidate(&rotated.0);
+    }
+    if payloads.is_empty() {
+        let rotated = SensitiveGrayImage(image::imageops::rotate180(&gray.0));
+        payloads = decode_qr_candidate(&rotated.0);
+    }
+    if payloads.is_empty() {
+        let rotated = SensitiveGrayImage(image::imageops::rotate270(&gray.0));
+        payloads = decode_qr_candidate(&rotated.0);
+    }
+    if payloads.is_empty() {
+        let mut inverted = SensitiveGrayImage(gray.0.clone());
+        image::imageops::invert(&mut inverted.0);
+        payloads = decode_qr_candidate(&inverted.0);
     }
 
     if payloads.is_empty() {
@@ -159,6 +191,35 @@ fn decode_qr_from_dynamic_image(img: &DynamicImage) -> Result<Vec<String>> {
         ));
     }
     Ok(payloads)
+}
+
+fn decode_dynamic_image_and_clear(img: DynamicImage) -> Result<Vec<String>> {
+    let result = decode_qr_from_dynamic_image(&img);
+    let mut decoded_bytes = img.into_bytes();
+    decoded_bytes.zeroize();
+    result
+}
+
+struct SensitiveGrayImage(GrayImage);
+
+impl Drop for SensitiveGrayImage {
+    fn drop(&mut self) {
+        self.0.as_flat_samples_mut().samples.zeroize();
+    }
+}
+
+fn decode_qr_candidate(gray: &GrayImage) -> Vec<String> {
+    let mut prepared = rqrr::PreparedImage::prepare(gray.clone());
+    let grids = prepared.detect_grids();
+    let mut payloads = Vec::new();
+    for grid in grids {
+        if let Ok((_meta, content)) = grid.decode() {
+            if !content.is_empty() && !payloads.contains(&content) {
+                payloads.push(content);
+            }
+        }
+    }
+    payloads
 }
 
 /// Encodes an RGBA image into a PNG byte buffer.
@@ -407,5 +468,25 @@ mod tests {
         let plain_qr = render_qr_png("https://example.com");
         let payloads = decode_qr_from_image_bytes(&plain_qr).unwrap();
         assert!(parse_qr_payloads_to_accounts(&payloads).is_err());
+    }
+
+    #[test]
+    fn qr_decoder_recovers_rotated_inverted_and_small_screenshot_codes() {
+        let uri = "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
+        let source = image::load_from_memory(&render_qr_png(uri))
+            .unwrap()
+            .to_luma8();
+        let rotated = image::imageops::rotate90(&source);
+        let mut inverted = rotated.clone();
+        image::imageops::invert(&mut inverted);
+        let small =
+            image::imageops::resize(&inverted, 96, 96, image::imageops::FilterType::Nearest);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(small)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+
+        let decoded = decode_qr_from_image_bytes(&cursor.into_inner()).unwrap();
+        assert!(decoded.iter().any(|payload| payload == uri));
     }
 }

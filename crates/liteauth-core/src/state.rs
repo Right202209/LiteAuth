@@ -582,8 +582,9 @@ impl AppState {
         bytes: &[u8],
     ) -> std::result::Result<Vec<ParsedAccountPreview>, IpcError> {
         self.require_vault_unlocked()?;
-        let payloads = decode_qr_from_image_bytes(bytes).map_err(IpcError::from)?;
+        let payloads = Zeroizing::new(decode_qr_from_image_bytes(bytes).map_err(IpcError::from)?);
         let parsed = parse_qr_payloads_to_accounts(&payloads).map_err(IpcError::from)?;
+        self.require_vault_unlocked()?;
         Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
     }
 
@@ -608,18 +609,77 @@ impl AppState {
         &self,
     ) -> std::result::Result<Vec<ParsedAccountPreview>, IpcError> {
         self.require_vault_unlocked()?;
-        let img = self
+        let (width, height, rgba) = self
             .clipboard
             .read_image_rgba()
             .map_err(IpcError::from)?
-            .ok_or_else(|| {
-                IpcError::from(LiteAuthError::QrDecodeFailed(
-                    "Clipboard does not contain an image".into(),
-                ))
-            })?;
-        let payloads = decode_qr_from_rgba(img.0, img.1, img.2).map_err(IpcError::from)?;
+            .ok_or_else(|| IpcError::from(LiteAuthError::ClipboardImportEmpty))?;
+        let mut rgba = Zeroizing::new(rgba);
+        let payloads = Zeroizing::new(
+            decode_qr_from_rgba(width, height, std::mem::take(&mut *rgba))
+                .map_err(IpcError::from)?,
+        );
         let parsed = parse_qr_payloads_to_accounts(&payloads).map_err(IpcError::from)?;
+        self.require_vault_unlocked()?;
         Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
+    }
+
+    /// Recognizes an authenticator link or QR image from the system clipboard.
+    pub fn recognize_clipboard_import(
+        &self,
+    ) -> std::result::Result<Vec<ParsedAccountPreview>, IpcError> {
+        self.require_vault_unlocked()?;
+        let text = self
+            .clipboard
+            .read_text()
+            .map(|text| text.map(Zeroizing::new));
+        match text {
+            Ok(Some(text)) => {
+                if let Some(result) = self.recognize_clipboard_text(&text)? {
+                    return Ok(result);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {}
+        }
+        match self.clipboard.read_image_rgba() {
+            Ok(Some((width, height, rgba))) => {
+                let mut rgba = Zeroizing::new(rgba);
+                let payloads = Zeroizing::new(
+                    decode_qr_from_rgba(width, height, std::mem::take(&mut *rgba))
+                        .map_err(IpcError::from)?,
+                );
+                let parsed = parse_qr_payloads_to_accounts(&payloads).map_err(IpcError::from)?;
+                self.require_vault_unlocked()?;
+                Ok(parsed.into_iter().map(ParsedAccountPreview::from).collect())
+            }
+            Ok(None) => Err(LiteAuthError::ClipboardImportEmpty.into()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn recognize_clipboard_text(
+        &self,
+        text: &str,
+    ) -> std::result::Result<Option<Vec<ParsedAccountPreview>>, IpcError> {
+        self.require_vault_unlocked()?;
+        if text.len() > MAX_PLAIN_CLIPBOARD_BYTES {
+            return Err(LiteAuthError::InvalidInput(
+                "Clipboard text exceeds maximum size limit".into(),
+            )
+            .into());
+        }
+        let text = text.trim().trim_start_matches('﻿').trim();
+        let scheme = text.split_once("://").map(|(scheme, _)| scheme);
+        if scheme.is_some_and(|s| {
+            s.eq_ignore_ascii_case("otpauth") || s.eq_ignore_ascii_case("otpauth-migration")
+        }) {
+            let parsed = self.parse_uri(text)?;
+            self.require_vault_unlocked()?;
+            Ok(Some(parsed))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn begin_screen_snip(&self) -> std::result::Result<ScreenCapturePreview, IpcError> {
@@ -808,6 +868,18 @@ mod tests {
     use crate::otp::{OtpAlgorithm, OtpType};
     use crate::system::clipboard::InMemoryClipboardBackend;
     use crate::vault::crypto::export_encrypted_backup;
+    use image::{DynamicImage, ImageFormat, Luma};
+    use qrcode::QrCode;
+
+    fn render_test_qr_png(content: &str) -> Vec<u8> {
+        let code = QrCode::new(content.as_bytes()).unwrap();
+        let image = code.render::<Luma<u8>>().min_dimensions(240, 240).build();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(image)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
 
     #[test]
     fn command_flow_add_copy_lock_and_qr_clipboard_decode() {
@@ -866,6 +938,63 @@ mod tests {
         assert!(state
             .import_backup_base64("AAAA", "pass1234", false)
             .is_err());
+    }
+
+    #[test]
+    fn clipboard_recognition_imports_uri_text_and_rejects_oversized_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let cb = Arc::new(InMemoryClipboardBackend::default());
+        let state = AppState::new_with_deps(
+            VaultStorage::new(dir.path().join("vault.dat")),
+            default_key_protector(),
+            KdfParams::fast_for_test(),
+            cb.clone(),
+        )
+        .unwrap();
+
+        cb.set_text(
+            "\u{feff}  otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub  ",
+        )
+        .unwrap();
+        let imported = state.recognize_clipboard_import().unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].issuer, "GitHub");
+        assert_eq!(imported[0].name, "alice");
+
+        cb.set_text(&"x".repeat(MAX_PLAIN_CLIPBOARD_BYTES + 1))
+            .unwrap();
+        assert_eq!(
+            state.recognize_clipboard_import().unwrap_err().code,
+            crate::error::ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn clipboard_recognition_decodes_qr_image_and_reports_empty_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let cb = Arc::new(InMemoryClipboardBackend::default());
+        let state = AppState::new_with_deps(
+            VaultStorage::new(dir.path().join("vault.dat")),
+            default_key_protector(),
+            KdfParams::fast_for_test(),
+            cb.clone(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            state.recognize_clipboard_import().unwrap_err().code,
+            crate::error::ErrorCode::ClipboardImportEmpty
+        );
+
+        let uri = "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
+        let image = image::load_from_memory(&render_test_qr_png(uri))
+            .unwrap()
+            .into_rgba8();
+        let (width, height) = image.dimensions();
+        cb.set_mock_image(width, height, image.into_raw());
+        let imported = state.recognize_clipboard_import().unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].name, "alice");
     }
 
     #[test]

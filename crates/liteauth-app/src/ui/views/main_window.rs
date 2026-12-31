@@ -14,6 +14,10 @@ use crate::actions::{
     SelectNext, SelectPrev,
 };
 use crate::app_controller::{AppController, AppEvent, AppView, MainWindowAction};
+use crate::desktop::clipboard_import::recognize_clipboard;
+#[cfg(target_os = "linux")]
+use crate::desktop::screen_snip::capture_linux_region;
+use crate::desktop::window_ops::{hide_main_for_snip, restore_main_after_snip};
 use crate::theme::ThemePalette;
 use crate::ui::primitives::button::{md_button, ButtonVariant};
 use crate::ui::primitives::text_input::{TextInput, TextInputEvent, TextInputOptions};
@@ -26,7 +30,6 @@ use crate::ui::views::edit_account_modal::{EditAccountModal, EditModalClosed};
 use crate::ui::views::empty_state::empty_state_view;
 use crate::ui::views::fab_menu::{fab_menu_overlay, AddMode, FabAction};
 use crate::ui::views::lock_screen::LockScreen;
-use crate::ui::views::screen_snip_overlay::{ScreenSnipEvent, ScreenSnipOverlay};
 use crate::ui::views::settings_modal::{SettingsModal, SettingsModalClosed};
 use crate::ui::views::top_bar::{
     render_top_bar, render_top_bar_menus, TopBarCallbacks, TopBarMenusCallbacks, TopBarMenusProps,
@@ -58,7 +61,7 @@ enum ModalInstance {
 
 /// Primary 380×640 portrait LiteAuth window.
 /// Hosts Google Authenticator 2FA list (`uniform_list`), TopBar view switcher, offline Base64 view,
-/// FAB speed dial, LockScreen, VaultRecoveryView, Add/Edit/Delete/Settings modals, ScreenSnipOverlay,
+/// FAB speed dial, LockScreen, VaultRecoveryView, Add/Edit/Delete/Settings modals,
 /// and SnackBar toasts.
 pub struct MainWindow {
     controller: Entity<AppController>,
@@ -73,7 +76,9 @@ pub struct MainWindow {
     hovered_card_id: Option<String>,
     context_menu: Option<ContextMenuState>,
     modal: Option<ModalInstance>,
-    snip_overlay: Option<(Entity<ScreenSnipOverlay>, Subscription)>,
+    snip_active: bool,
+    clipboard_import_pending: bool,
+    async_generation: u64,
     scroll_handle: UniformListScrollHandle,
     lock_screen: Entity<LockScreen>,
     recovery_view: Entity<VaultRecoveryView>,
@@ -172,7 +177,9 @@ impl MainWindow {
             hovered_card_id: None,
             context_menu: None,
             modal: None,
-            snip_overlay: None,
+            snip_active: false,
+            clipboard_import_pending: false,
+            async_generation: 0,
             scroll_handle: UniformListScrollHandle::new(),
             lock_screen,
             recovery_view,
@@ -268,6 +275,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_handle.focus(window, cx);
         let palette = self.current_palette(window, cx);
         let modal =
             cx.new(|cx| AddAccountModal::new(self.controller.clone(), mode, previews, palette, cx));
@@ -324,73 +332,143 @@ impl MainWindow {
     }
 
     fn start_screen_snip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let core_state = self.controller.read(cx).core_state();
-        let window_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let captured = cx
-                .background_executor()
-                .spawn(async move { core_state.begin_screen_snip_png() })
-                .await;
+        if self.snip_active || self.clipboard_import_pending {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.start_linux_snip(window, cx);
+        }
+        #[cfg(windows)]
+        {
+            self.start_windows_snip(window, cx);
+        }
+    }
 
-            let _ = cx.update_window(window_handle, |_, window, cx| {
+    #[cfg(target_os = "linux")]
+    fn start_linux_snip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.hide_for_snip(window, cx) {
+            return;
+        }
+        let wayland = cx.compositor_name() == "Wayland";
+        let generation = self.async_generation;
+        let core_state = self.controller.read(cx).core_state();
+        let main = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match capture_linux_region(wayland).map_err(str::to_owned)? {
+                        Some(png) => core_state
+                            .decode_qr_image_bytes(&png)
+                            .map(Some)
+                            .map_err(|err| format_error_message(&err)),
+                        None => Ok(None),
+                    }
+                })
+                .await;
+            let _ = cx.update_window(main, |_, window, cx| {
                 let _ = this.update(cx, |win, cx| {
-                    if !win.controller.read(cx).status().unlocked {
-                        let _ = win.controller.read(cx).core_state().cancel_screen_snip();
-                        return;
-                    }
-                    match captured {
-                        Ok((w, h, png)) => {
-                            let core_state = win.controller.read(cx).core_state();
-                            let overlay = cx.new(|_| {
-                                ScreenSnipOverlay::new(
-                                    win.controller.clone(),
-                                    core_state,
-                                    w,
-                                    h,
-                                    &png,
-                                )
-                            });
-                            let sub = cx.subscribe_in(
-                                &overlay,
-                                window,
-                                |this, _, ev: &ScreenSnipEvent, window, cx| match ev {
-                                    ScreenSnipEvent::Decoded(previews) => {
-                                        this.snip_overlay = None;
-                                        if !this.controller.read(cx).status().unlocked {
-                                            return;
-                                        }
-                                        let mode = if previews.len() > 1 {
-                                            AddMode::Batch
-                                        } else {
-                                            AddMode::Manual
-                                        };
-                                        this.open_add_modal(mode, previews.clone(), window, cx);
-                                    }
-                                    ScreenSnipEvent::Cancelled => {
-                                        this.snip_overlay = None;
-                                        this.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    }
-                                },
-                            );
-                            win.snip_overlay = Some((overlay, sub));
-                            cx.notify();
-                        }
-                        Err(_) => {
-                            win.show_toast(
-                                "当前平台不支持直接截屏，请截图后按 Ctrl+V 或选择图片扫码"
-                                    .to_string(),
-                                cx,
-                            );
-                        }
-                    }
+                    win.finish_snip(generation, result, window, cx)
                 });
             });
         })
         .detach();
     }
 
+    #[cfg(windows)]
+    fn start_windows_snip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.hide_for_snip(window, cx) {
+            return;
+        }
+        let generation = self.async_generation;
+        let sequence_before = crate::desktop::window_ops::clipboard_sequence_number();
+        let core_state = self.controller.read(cx).core_state();
+        let main = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let launched = std::process::Command::new("explorer.exe")
+                .arg("ms-screenclip:")
+                .spawn()
+                .is_ok();
+            let result = if !launched {
+                Err("无法启动系统截图，请按 Win+Shift+S 后重试".to_string())
+            } else {
+                let mut result = None;
+                for _ in 0..80 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    if crate::desktop::window_ops::clipboard_sequence_number() == sequence_before {
+                        continue;
+                    }
+                    let state = core_state.clone();
+                    if let Ok(items) = cx
+                        .background_executor()
+                        .spawn(async move { state.recognize_clipboard_import() })
+                        .await
+                    {
+                        result = Some(items);
+                        break;
+                    }
+                }
+                Ok(result)
+            };
+            let _ = cx.update_window(main, |_, window, cx| {
+                let _ = this.update(cx, |win, cx| {
+                    win.finish_snip(generation, result, window, cx)
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn hide_for_snip(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !hide_main_for_snip(window) {
+            self.show_toast("无法隐藏主窗口，请截图后按 Ctrl+V 添加".into(), cx);
+            return false;
+        }
+        self.async_generation = self.async_generation.wrapping_add(1).max(1);
+        self.snip_active = true;
+        self.controller.update(cx, |c, cx| {
+            c.request_hide_quick_popup(cx);
+            c.set_main_visible(false, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    fn finish_snip(
+        &mut self,
+        generation: u64,
+        result: Result<Option<Vec<ParsedAccountPreview>>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.async_generation {
+            return;
+        }
+        self.snip_active = false;
+        self.controller
+            .update(cx, |c, cx| c.set_main_visible(true, cx));
+        if self.controller.read(cx).status().unlocked {
+            match result {
+                Ok(Some(previews)) => self.open_add_modal(AddMode::Manual, previews, window, cx),
+                Ok(None) => self.focus_handle.focus(window, cx),
+                Err(error) => self.show_toast(error, cx),
+            }
+        }
+        restore_main_after_snip(window);
+        cx.notify();
+    }
+
     fn reset_ui_on_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.async_generation = self.async_generation.wrapping_add(1).max(1);
+        self.snip_active = false;
+        self.clipboard_import_pending = false;
+        restore_main_after_snip(window);
         self.active_view = AppView::Authenticator;
         self.view_menu_open = false;
         self.overflow_menu_open = false;
@@ -401,9 +479,6 @@ impl MainWindow {
         self.hovered_card_id = None;
         self.context_menu = None;
         self.close_modal(window, cx);
-        if let Some((overlay, _)) = self.snip_overlay.take() {
-            overlay.update(cx, |o, cx| o.cancel(cx));
-        }
         self.base64_view
             .update(cx, |v, cx| v.sync_from_controller_session(cx));
         self.controller
@@ -460,7 +535,7 @@ impl MainWindow {
         if !self.controller.read(cx).status().unlocked
             || self.active_view != AppView::Authenticator
             || self.modal.is_some()
-            || self.snip_overlay.is_some()
+            || self.snip_active
         {
             return;
         }
@@ -475,10 +550,7 @@ impl MainWindow {
     }
 
     fn on_new_account(&mut self, _: &NewAccount, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.controller.read(cx).status().unlocked
-            || self.modal.is_some()
-            || self.snip_overlay.is_some()
-        {
+        if !self.controller.read(cx).status().unlocked || self.modal.is_some() || self.snip_active {
             return;
         }
         self.view_menu_open = false;
@@ -503,33 +575,44 @@ impl MainWindow {
     ) {
         if !self.controller.read(cx).status().unlocked
             || self.active_view != AppView::Authenticator
-            || self.modal.is_some()
-            || self.snip_overlay.is_some()
+            || self.snip_active
+            || self.clipboard_import_pending
         {
             return;
         }
-        let core_state = self.controller.read(cx).core_state();
+        if let Some(ModalInstance::Add { entity, .. }) = self.modal.as_ref() {
+            if entity.read(cx).is_qr_mode() {
+                let entity = entity.clone();
+                entity.update(cx, |modal, cx| modal.decode_clipboard_qr(cx));
+            }
+            return;
+        }
+        if self.modal.is_some() {
+            return;
+        }
+        self.clipboard_import_pending = true;
+        self.async_generation = self.async_generation.wrapping_add(1).max(1);
+        let generation = self.async_generation;
+        self.fab_open = false;
+        cx.notify();
+        let task = recognize_clipboard(self.controller.read(cx).core_state(), cx);
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { core_state.decode_qr_from_clipboard() })
-                .await;
+            let res = task.await;
             let _ = cx.update_window(window_handle, |_, window, cx| {
                 let _ = this.update(cx, |win, cx| {
-                    if !win.controller.read(cx).status().unlocked {
+                    if win.async_generation != generation {
+                        return;
+                    }
+                    win.clipboard_import_pending = false;
+                    if !win.controller.read(cx).status().unlocked
+                        || win.active_view != AppView::Authenticator
+                        || win.modal.is_some()
+                    {
                         return;
                     }
                     match res {
-                        Ok(previews) if !previews.is_empty() => {
-                            let mode = if previews.len() > 1 {
-                                AddMode::Batch
-                            } else {
-                                AddMode::Manual
-                            };
-                            win.open_add_modal(mode, previews, window, cx);
-                        }
-                        Ok(_) => win.show_toast("剪贴板图片中未找到有效二维码".to_string(), cx),
+                        Ok(previews) => win.open_add_modal(AddMode::Manual, previews, window, cx),
                         Err(err) => win.show_toast(format_error_message(&err), cx),
                     }
                 });
@@ -544,10 +627,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((overlay, _)) = self.snip_overlay.take() {
-            overlay.update(cx, |o, cx| o.cancel(cx));
-            self.focus_handle.focus(window, cx);
-            cx.notify();
+        if self.snip_active {
             return;
         }
         if self.modal.is_some() {
@@ -1166,7 +1246,7 @@ impl Render for MainWindow {
             .when(
                 self.active_view == AppView::Authenticator
                     && self.modal.is_none()
-                    && self.snip_overlay.is_none(),
+                    && !self.snip_active,
                 |this| {
                     let ent_fab = cx.entity();
                     this.child(fab_menu_overlay(
@@ -1200,9 +1280,6 @@ impl Render for MainWindow {
             })
             .when_some(top_bar_menus, |this, el| this.child(el))
             .when_some(modal_overlay, |this, el| this.child(el))
-            .when_some(self.snip_overlay.as_ref(), |this, (overlay, _)| {
-                this.child(overlay.clone())
-            })
             .when_some(self.toast_message.clone(), |this, msg| {
                 this.child(md_snackbar(msg, palette))
             })
