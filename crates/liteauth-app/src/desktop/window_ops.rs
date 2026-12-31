@@ -253,7 +253,7 @@ fn normalize_tray_coords_to_logical(anchor: RectI32, cursor: (i32, i32)) -> (Rec
         if hdc.is_null() {
             1.0
         } else {
-            let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+            let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32);
             ReleaseDC(std::ptr::null_mut(), hdc);
             if dpi > 0 {
                 f64::from(dpi) / 96.0
