@@ -169,6 +169,11 @@ pub fn read_bounded_file(
     label: &'static str,
 ) -> Result<Vec<u8>, FileDialogError> {
     let max_mib = max_bytes / (1024 * 1024);
+    let path_metadata = std::fs::metadata(path)
+        .map_err(|err| FileDialogError::Io(format!("读取{label}失败：{err}")))?;
+    if !path_metadata.is_file() {
+        return Err(FileDialogError::Io(format!("所选{label}不是普通文件")));
+    }
     let file = std::fs::File::open(path)
         .map_err(|err| FileDialogError::Io(format!("读取{label}失败：{err}")))?;
     let meta = file
