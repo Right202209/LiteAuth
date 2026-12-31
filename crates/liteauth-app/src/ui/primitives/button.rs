@@ -52,7 +52,9 @@ pub fn md_button(
         ),
     };
 
+    let id = id.into();
     let mut el = div()
+        .debug_selector(|| id.to_string())
         .id(id)
         .flex()
         .items_center()

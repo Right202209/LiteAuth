@@ -8,7 +8,7 @@ use crate::desktop::file_dialog::save_backup_file_bytes;
 use crate::theme::ThemePalette;
 use crate::ui::primitives::button::{md_button, ButtonVariant};
 use crate::ui::primitives::checkbox::md_checkbox_row;
-use crate::ui::primitives::modal::md_modal;
+use crate::ui::primitives::modal::md_modal_with_banner;
 use crate::ui::primitives::select::md_choice_bar;
 use crate::ui::primitives::text_input::{TextInput, TextInputOptions};
 
@@ -308,8 +308,6 @@ impl SettingsModal {
         cx.notify();
 
         let core_state = self.controller.read(cx).core_state();
-        let controller = self.controller.clone();
-
         cx.spawn(async move |this, cx| {
             let enc = cx
                 .background_executor()
@@ -329,23 +327,26 @@ impl SettingsModal {
                 Err(err) => Err(format_error_message(&err)),
             };
 
-            let _ = this.update(cx, |modal, cx| {
-                modal.busy = false;
-                modal.backup_pass_input.update(cx, |i, cx| i.clear(cx));
-                modal.backup_confirm_input.update(cx, |i, cx| i.clear(cx));
-                match outcome {
-                    Ok(true) => {
-                        controller.update(cx, |c, cx| {
-                            c.notify_toast("已导出加密备份文件".to_string(), cx);
-                        });
-                    }
-                    Ok(false) => {}
-                    Err(msg) => modal.error = Some(msg),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |modal, cx| modal.finish_export(outcome, cx));
         })
         .detach();
+    }
+
+    fn finish_export(&mut self, outcome: Result<bool, String>, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.error = None;
+        match outcome {
+            Ok(true) => {
+                self.backup_pass_input.update(cx, |i, cx| i.clear(cx));
+                self.backup_confirm_input.update(cx, |i, cx| i.clear(cx));
+                self.controller.update(cx, |c, cx| {
+                    c.notify_toast("已导出加密备份文件".to_string(), cx);
+                });
+            }
+            Ok(false) => {}
+            Err(msg) => self.error = Some(msg),
+        }
+        cx.notify();
     }
 }
 
@@ -371,21 +372,25 @@ impl Render for SettingsModal {
         let ent_autolock = cx.entity();
         let utc_secs = self.controller.read(cx).now_ms() / 1_000;
 
+        let banner = self.error.clone().map(|err| {
+            div()
+                .debug_selector(|| "settings-error".into())
+                .flex_shrink_0()
+                .mx(px(16.0))
+                .mt(px(12.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(palette.warning_bg)
+                .text_size(px(12.0))
+                .text_color(palette.warning)
+                .child(err)
+                .into_any_element()
+        });
+
         let body = div()
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .when_some(self.error.clone(), |this, err| {
-                this.child(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(palette.warning_bg)
-                        .text_size(px(12.0))
-                        .text_color(palette.warning)
-                        .child(err),
-                )
-            })
             .when(portable, |this| {
                 let mut msg = "便携模式（Portable）已启用：数据保存在程序同级 data/ 目录，不写入宿主机开机自启。".to_string();
                 if auth_mode == AuthMode::Dpapi {
@@ -629,7 +634,7 @@ impl Render for SettingsModal {
             )
             .into_any_element();
 
-        md_modal(
+        md_modal_with_banner(
             "settings-modal",
             "设置与备份",
             palette,
@@ -637,6 +642,7 @@ impl Render for SettingsModal {
                 this.clear_sensitive(cx);
                 cx.emit(SettingsModalClosed);
             }),
+            banner,
             body,
         )
     }
@@ -666,4 +672,92 @@ fn small_label(label: &'static str, palette: ThemePalette) -> impl IntoElement {
         .text_size(px(12.0))
         .text_color(palette.text_secondary)
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size, Modifiers, ScrollDelta, ScrollEvent, TestAppContext};
+    use liteauth_core::state::AppState;
+    use liteauth_core::system::clipboard::InMemoryClipboardBackend;
+    use liteauth_core::vault::crypto::{default_key_protector, KdfParams};
+    use liteauth_core::vault::storage::VaultStorage;
+    use std::sync::Arc;
+
+    #[gpui::test]
+    fn export_errors_stay_visible_and_only_success_clears_passphrases(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new_with_deps(
+            VaultStorage::new(dir.path().join("vault.dat")),
+            default_key_protector(),
+            KdfParams::default(),
+            Arc::new(InMemoryClipboardBackend::default()),
+        )
+        .unwrap();
+        let controller = cx.new(|cx| AppController::new(Arc::new(state), cx));
+        let (modal, cx) =
+            cx.add_window_view(|_, cx| SettingsModal::new(controller, ThemePalette::light(), cx));
+
+        for (width, height) in [(380.0, 640.0), (340.0, 480.0)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            cx.run_until_parked();
+            let viewport = cx.debug_bounds("modal-body-scroll").unwrap();
+            cx.simulate_event(ScrollEvent {
+                position: viewport.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let button = cx.debug_bounds("settings-export-backup-btn").unwrap();
+            assert!(button.top() >= viewport.top() && button.bottom() <= viewport.bottom());
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+            let banner = cx.debug_bounds("settings-error").unwrap();
+            let header = cx.debug_bounds("modal-header").unwrap();
+            let body = cx.debug_bounds("modal-body-scroll").unwrap();
+            assert!(header.bottom() <= banner.top());
+            assert!(banner.bottom() <= body.top());
+
+            cx.update(|_, app| {
+                modal.update(app, |m, cx| {
+                    assert_eq!(m.error.as_deref(), Some("备份口令长度至少为 6 位"));
+                    for input in [&m.backup_pass_input, &m.backup_confirm_input] {
+                        input.update(cx, |i, cx| i.set_text("test-passphrase", cx));
+                    }
+                    m.busy = true;
+                    m.finish_export(
+                        Err("保存备份文件失败：No such file or directory (os error 2)".into()),
+                        cx,
+                    );
+                    assert!(!m.busy);
+                    assert!(m.error.is_some());
+                    for input in [&m.backup_pass_input, &m.backup_confirm_input] {
+                        assert!(input.read(cx).text() == "test-passphrase");
+                    }
+                });
+            });
+            cx.run_until_parked();
+            let banner = cx.debug_bounds("settings-error").unwrap();
+            let header = cx.debug_bounds("modal-header").unwrap();
+            let body = cx.debug_bounds("modal-body-scroll").unwrap();
+            assert!(header.bottom() <= banner.top());
+            assert!(banner.bottom() <= body.top());
+            assert!(banner.bottom() <= px(height));
+
+            cx.update(|_, app| {
+                modal.update(app, |m, cx| {
+                    m.finish_export(Ok(false), cx);
+                    assert!(m.error.is_none());
+                    for input in [&m.backup_pass_input, &m.backup_confirm_input] {
+                        assert!(input.read(cx).text() == "test-passphrase");
+                    }
+                    m.finish_export(Ok(true), cx);
+                    assert!(m.backup_pass_input.read(cx).is_empty());
+                    assert!(m.backup_confirm_input.read(cx).is_empty());
+                });
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-error").is_none());
+        }
+    }
 }

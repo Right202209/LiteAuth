@@ -14,6 +14,18 @@ pub fn md_modal(
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     body: AnyElement,
 ) -> impl IntoElement {
+    md_modal_with_banner(id, title, palette, on_close, None, body)
+}
+
+/// Keeps the optional banner below the title while the body scrolls.
+pub fn md_modal_with_banner(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    palette: ThemePalette,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    banner: Option<AnyElement>,
+    body: AnyElement,
+) -> impl IntoElement {
     let on_close = std::rc::Rc::new(on_close);
     let backdrop_close = std::rc::Rc::clone(&on_close);
     div()
@@ -52,7 +64,9 @@ pub fn md_modal(
                 })
                 .child(
                     div()
+                        .debug_selector(|| "modal-header".into())
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .justify_between()
                         .px(px(16.0))
@@ -75,9 +89,11 @@ pub fn md_modal(
                             move |ev, window, cx| on_close(ev, window, cx),
                         )),
                 )
+                .children(banner)
                 .child(
                     div()
                         .id("modal-body-scroll")
+                        .debug_selector(|| "modal-body-scroll".into())
                         .flex_1()
                         .overflow_y_scroll()
                         .p(px(16.0))
