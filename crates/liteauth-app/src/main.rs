@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    px, size, App, AppContext, Entity, TitlebarOptions, WindowHandle, WindowId, WindowKind,
-    WindowOptions,
+    px, size, App, AppContext, Entity, QuitMode, TitlebarOptions, WindowHandle, WindowId,
+    WindowKind, WindowOptions,
 };
 use liteauth_app::actions;
 use liteauth_app::app_controller::{AppController, AppEvent, GlobalAppController};
@@ -24,7 +24,19 @@ use liteauth_app::ui::views::quick_popup::QuickPopupWindow;
 use liteauth_core::state::AppState;
 use liteauth_core::system::window_geometry::{has_silent_flag, RectI32};
 
+#[cfg(test)]
+mod tray_tests;
+
 const BLUR_TOGGLE_DEBOUNCE_MS: u64 = 250;
+
+fn quit_mode_for_tray(tray_available: bool) -> QuitMode {
+    // Tray toggles and popup dismissal can both leave the app with zero windows.
+    if tray_available {
+        QuitMode::Explicit
+    } else {
+        QuitMode::LastWindowClosed
+    }
+}
 
 struct WindowCoordinator {
     main_window: Option<WindowHandle<MainWindow>>,
@@ -43,7 +55,8 @@ fn main() {
     let app_state = Arc::new(AppState::new_default().expect("failed to initialize LiteAuth vault"));
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<DesktopCommand>();
-    let _tray_handle = start_system_tray(Arc::clone(&app_state), cmd_tx.clone());
+    let tray = Rc::new(start_system_tray(Arc::clone(&app_state), cmd_tx.clone()));
+    let tray_available = tray.is_available();
 
     let initial_hotkey = app_state
         .get_vault_status()
@@ -52,9 +65,11 @@ fn main() {
     let hotkey_controller = GlobalHotkeyController::new(&initial_hotkey, cmd_tx);
 
     gpui_platform::application()
+        .with_quit_mode(quit_mode_for_tray(tray_available))
         .with_assets(LiteAuthAssets)
         .run(move |cx: &mut App| {
             actions::bind_keys(cx);
+            register_exit_cleanup(cx, Arc::clone(&app_state));
 
             let controller = cx.new(|cx| AppController::new(Arc::clone(&app_state), cx));
             cx.set_global(GlobalAppController(controller.clone()));
@@ -135,11 +150,13 @@ fn main() {
                 let coord = Rc::clone(&coordinator);
                 let ctrl = controller.clone();
                 let state_cmd = Arc::clone(&app_state);
+                let tray_cmd = Rc::clone(&tray);
                 cx.spawn(async move |cx| {
                     while let Ok(cmd) = cmd_rx.recv().await {
                         let coord = Rc::clone(&coord);
                         let ctrl = ctrl.clone();
                         let state_cmd = Arc::clone(&state_cmd);
+                        let tray_cmd = Rc::clone(&tray_cmd);
                         cx.update(move |cx| match cmd {
                             DesktopCommand::ToggleMainWindow => {
                                 close_quick_popup(&coord, &ctrl, cx);
@@ -170,6 +187,15 @@ fn main() {
                             DesktopCommand::ToggleQuickPopup { anchor, cursor } => {
                                 toggle_quick_popup(&coord, &ctrl, &state_cmd, anchor, cursor, cx);
                             }
+                            DesktopCommand::TrayUnavailable => {
+                                handle_tray_unavailable(
+                                    tray_cmd.is_available(),
+                                    &coord,
+                                    &ctrl,
+                                    &state_cmd,
+                                    cx,
+                                );
+                            }
                             DesktopCommand::QuitApp => {
                                 quit_cleanly(&coord, &state_cmd, cx);
                             }
@@ -184,6 +210,8 @@ fn main() {
                 let coord = Rc::clone(&coordinator);
                 let ctrl = controller.clone();
                 cx.on_window_closed(move |cx, window_id| {
+                    // Recheck before GPUI decides whether the last window should end the process.
+                    cx.set_quit_mode(quit_mode_for_tray(tray.is_available()));
                     let (cleared_main, cleared_popup) = {
                         let mut c = coord.borrow_mut();
                         let mut cm = false;
@@ -210,12 +238,29 @@ fn main() {
                 .detach();
             }
 
-            if silent_launch {
+            if silent_launch && tray_available {
                 controller.update(cx, |c, cx| c.set_main_visible(false, cx));
             } else {
                 open_or_focus_main_window(&coordinator, &controller, &app_state, cx);
             }
         });
+}
+
+fn handle_tray_unavailable(
+    tray_available: bool,
+    coord: &Rc<RefCell<WindowCoordinator>>,
+    controller: &Entity<AppController>,
+    app_state: &Arc<AppState>,
+    cx: &mut App,
+) {
+    let should_open = {
+        let c = coord.borrow();
+        !tray_available && !c.quitting && c.main_window.is_none() && !c.opening_main
+    };
+    if should_open {
+        // Keep an existing popup alive until the main window has finished opening.
+        open_or_focus_main_window(coord, controller, app_state, cx);
+    }
 }
 
 fn open_or_focus_main_window(
@@ -449,8 +494,20 @@ fn quit_cleanly(coord: &Rc<RefCell<WindowCoordinator>>, app_state: &Arc<AppState
             }
         });
     }
-    app_state.flush_prefs();
-    let _ = app_state.lock_vault();
-    let _ = app_state.clear_clipboard_if_sensitive();
     cx.quit();
+}
+
+// Both explicit quit and the last-window fallback must clear sensitive state.
+fn register_exit_cleanup(cx: &App, state: Arc<AppState>) {
+    cx.on_app_quit(move |_| {
+        state.flush_prefs();
+        if state.lock_vault().is_err() {
+            eprintln!("Failed to lock vault on exit");
+        }
+        if state.clear_clipboard_if_sensitive().is_err() {
+            eprintln!("Failed to clear sensitive clipboard on exit");
+        }
+        std::future::ready(())
+    })
+    .detach();
 }

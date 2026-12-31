@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_channel::Sender;
@@ -6,23 +8,48 @@ use liteauth_core::system::window_geometry::RectI32;
 
 use crate::assets::APP_ICON_32_PNG;
 
+#[cfg(windows)]
+const TRAY_TOOLTIP: &str = "LiteAuth — 左键主窗口 / 右键快捷取码";
+
 /// Cross-platform desktop shell commands dispatched from tray icons and global hotkeys.
 #[derive(Debug, Clone)]
 pub enum DesktopCommand {
     ToggleMainWindow,
     ShowMainWindow,
     ToggleQuickPopup { anchor: RectI32, cursor: (i32, i32) },
+    TrayUnavailable,
     QuitApp,
 }
 
 /// Handle keeping the OS tray icon alive for the lifetime of the application.
 pub struct TrayHandle {
     #[cfg(windows)]
-    _tray: Option<tray_icon::TrayIcon>,
+    tray: Option<tray_icon::TrayIcon>,
     #[cfg(target_os = "linux")]
-    _handle: Option<ksni::blocking::Handle<LinuxTray>>,
+    handle: Option<ksni::blocking::Handle<LinuxTray>>,
+    #[cfg(target_os = "linux")]
+    watcher_online: Arc<AtomicBool>,
     #[cfg(not(any(windows, target_os = "linux")))]
     _marker: (),
+}
+
+impl TrayHandle {
+    /// Whether the tray icon is available for reopening the app.
+    pub fn is_available(&self) -> bool {
+        #[cfg(windows)]
+        return self.tray.as_ref().is_some_and(|tray| {
+            // The builder can succeed before Explorer accepts the icon.
+            tray.set_tooltip(Some(TRAY_TOOLTIP)).is_ok()
+        });
+        #[cfg(target_os = "linux")]
+        return self.watcher_online.load(Ordering::Relaxed)
+            && self
+                .handle
+                .as_ref()
+                .is_some_and(|handle| !handle.is_closed());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        false
+    }
 }
 
 /// Starts the native system tray icon (Windows `tray-icon`; Linux pure D-Bus `ksni`, zero GTK).
@@ -52,7 +79,7 @@ fn decode_tray_rgba() -> Option<(u32, u32, Vec<u8>)> {
 fn start_windows_tray(state: Arc<AppState>, tx: Sender<DesktopCommand>) -> TrayHandle {
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let mut builder = TrayIconBuilder::new().with_tooltip("LiteAuth — 左键主窗口 / 右键快捷取码");
+    let mut builder = TrayIconBuilder::new().with_tooltip(TRAY_TOOLTIP);
     if let Some((w, h, rgba)) = decode_tray_rgba() {
         if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
             builder = builder.with_icon(icon);
@@ -99,7 +126,7 @@ fn start_windows_tray(state: Arc<AppState>, tx: Sender<DesktopCommand>) -> TrayH
         }
     });
 
-    TrayHandle { _tray: tray }
+    TrayHandle { tray }
 }
 
 #[cfg(target_os = "linux")]
@@ -107,6 +134,7 @@ struct LinuxTray {
     state: Arc<AppState>,
     tx: Sender<DesktopCommand>,
     icon_pixmap: Vec<ksni::Icon>,
+    watcher_online: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -121,6 +149,18 @@ impl ksni::Tray for LinuxTray {
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         self.icon_pixmap.clone()
+    }
+
+    fn watcher_online(&self) {
+        self.watcher_online.store(true, Ordering::Relaxed);
+    }
+
+    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+        if self.watcher_online.swap(false, Ordering::Relaxed) {
+            let _ = self.tx.try_send(DesktopCommand::TrayUnavailable);
+        }
+        // Keep the service running so ksni can re-register when the watcher returns.
+        true
     }
 
     fn activate(&mut self, x: i32, y: i32) {
@@ -202,11 +242,55 @@ fn start_linux_tray(state: Arc<AppState>, tx: Sender<DesktopCommand>) -> TrayHan
         })
         .unwrap_or_default();
 
+    // A successful spawn establishes the initial registration. ksni only sends
+    // watcher_online after the watcher disappears and comes back.
+    let watcher_online = Arc::new(AtomicBool::new(true));
     let service = LinuxTray {
         state,
         tx,
         icon_pixmap,
+        watcher_online: Arc::clone(&watcher_online),
     };
     let handle = service.spawn().ok();
-    TrayHandle { _handle: handle }
+    TrayHandle {
+        handle,
+        watcher_online,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_tray_tracks_watcher_loss_and_recovery() {
+    use ksni::Tray;
+    use liteauth_core::system::clipboard::InMemoryClipboardBackend;
+    use liteauth_core::vault::{crypto::UnixKeyFileProtector, storage::VaultStorage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_deps(
+        VaultStorage::new(dir.path().join("vault.dat")),
+        Box::new(UnixKeyFileProtector::new(dir.path().join("device.key"))),
+        Default::default(),
+        Arc::new(InMemoryClipboardBackend::default()),
+    )
+    .unwrap();
+    let watcher_online = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = async_channel::unbounded();
+    let tray = LinuxTray {
+        state: Arc::new(state),
+        tx,
+        icon_pixmap: Vec::new(),
+        watcher_online: Arc::clone(&watcher_online),
+    };
+    assert!(tray.watcher_offline(ksni::OfflineReason::No));
+    assert!(!watcher_online.load(Ordering::Relaxed));
+    assert!(matches!(rx.try_recv(), Ok(DesktopCommand::TrayUnavailable)));
+    assert!(tray.watcher_offline(ksni::OfflineReason::No));
+    assert!(
+        rx.try_recv().is_err(),
+        "repeat failures must not flood the UI"
+    );
+    tray.watcher_online();
+    assert!(watcher_online.load(Ordering::Relaxed));
+    assert!(tray.watcher_offline(ksni::OfflineReason::No));
+    assert!(matches!(rx.try_recv(), Ok(DesktopCommand::TrayUnavailable)));
 }
