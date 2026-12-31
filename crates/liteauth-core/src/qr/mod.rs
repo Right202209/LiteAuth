@@ -241,7 +241,7 @@ pub fn capture_virtual_screen_raw_png() -> Result<(u32, u32, Zeroizing<Vec<u8>>)
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        HDC, HGDIOBJ, HGDI_ERROR, SRCCOPY,
+        HDC, HGDIOBJ, SRCCOPY,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -323,7 +323,7 @@ pub fn capture_virtual_screen_raw_png() -> Result<(u32, u32, Zeroizing<Vec<u8>>)
         }
 
         let old_obj = SelectObject(hdc_mem.0, hbm.0);
-        if old_obj.is_null() || old_obj == HGDI_ERROR {
+        if old_obj.is_null() || old_obj.addr() == usize::MAX {
             return Err(LiteAuthError::SystemError(
                 "Failed to select screen capture bitmap into DC".into(),
             ));
