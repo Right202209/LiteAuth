@@ -1381,6 +1381,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn main_card_content_is_aligned_with_and_without_notes(cx: &mut TestAppContext) {
+        let (_dir, state, _) = make_menu_test_state();
+        let pinned = state.list_accounts().unwrap().remove(0);
+        state
+            .update_account(UpdateAccountInput {
+                id: pinned.id,
+                issuer: pinned.issuer,
+                name: pinned.name,
+                note: pinned.note,
+                pinned: true,
+            })
+            .unwrap();
+        state
+            .add_account(AddAccountInput {
+                issuer: "Example".into(),
+                name: "long account name ".repeat(4),
+                note: "Work account ".repeat(8),
+                secret: "JBSWY3DPEHPK3PXP".into(),
+                otp_type: OtpType::Hotp,
+                algorithm: OtpAlgorithm::Sha1,
+                digits: 8,
+                period: 30,
+                counter: 0,
+            })
+            .unwrap();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (_, visual_cx) =
+            cx.add_window_view(|window, cx| MainWindow::new(controller, window, cx));
+        for (width, height) in [(340.0, 480.0), (380.0, 640.0)] {
+            visual_cx.simulate_resize(gpui::size(px(width), px(height)));
+            visual_cx.run_until_parked();
+            let first = visual_cx.debug_bounds("card-code-0").unwrap();
+            let second = visual_cx.debug_bounds("card-code-1").unwrap();
+            let title = visual_cx.debug_bounds("card-title-1").unwrap();
+            let note = visual_cx.debug_bounds("card-note-1").unwrap();
+            let menu = visual_cx.debug_bounds("card-menu-slot-0").unwrap();
+            let timer = visual_cx.debug_bounds("card-totp-slot-0").unwrap();
+            let refresh = visual_cx.debug_bounds("card-hotp-slot-1").unwrap();
+            let first_card = visual_cx.debug_bounds("account-card-0").unwrap();
+            let second_card = visual_cx.debug_bounds("account-card-1").unwrap();
+            assert_eq!(first_card.size.height, px(94.0));
+            assert_eq!(second_card.size.height, px(94.0));
+            assert_eq!(second_card.top() - first_card.top(), px(102.0));
+            assert_eq!(second.center().y - first.center().y, px(102.0));
+            assert_eq!(first.left(), second.left());
+            assert_eq!(
+                visual_cx.debug_bounds("card-title-0").unwrap().left(),
+                first.left()
+            );
+            assert_eq!(title.left(), second.left());
+            assert!(title.bottom() <= second.top());
+            assert_eq!(note.left(), second.left());
+            assert!(note.top() >= refresh.bottom());
+            assert!(note.bottom() <= second_card.bottom() && note.right() <= second_card.right());
+            assert_eq!(menu.center().x, timer.center().x);
+            assert_eq!(timer.center().x, refresh.center().x);
+            assert_eq!(first.center().y, timer.center().y);
+            assert_eq!(second.center().y, refresh.center().y);
+            assert!(second.right() <= refresh.left());
+        }
+    }
+
+    #[gpui::test]
     fn fab_menu_mouse_selection_toggle_and_outside_dismissal(cx: &mut TestAppContext) {
         let (_dir, state, cb) = make_menu_test_state();
         let controller = cx.new(|cx| AppController::new(state, cx));

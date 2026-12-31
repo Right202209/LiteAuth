@@ -6,6 +6,8 @@ use gpui::{
 use crate::theme::ThemePalette;
 use crate::ui::primitives::icon::render_icon;
 
+pub(crate) const MD_ICON_BUTTON_SIZE: f32 = 34.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
     Primary,
@@ -102,8 +104,8 @@ pub fn md_icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(34.0))
-        .rounded(px(17.0))
+        .size(px(MD_ICON_BUTTON_SIZE))
+        .rounded(px(MD_ICON_BUTTON_SIZE / 2.0))
         .bg(bg)
         .cursor_pointer()
         .hover(move |s| s.bg(palette.surface_hover))

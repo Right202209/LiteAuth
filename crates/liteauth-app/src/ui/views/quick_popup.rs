@@ -555,14 +555,19 @@ impl Render for QuickPopupWindow {
                                                             .into_any_element()
                                                     })
                                                     .child(match acc.otp_type {
-                                                        OtpType::Totp => countdown_timer(
-                                                            acc.remaining_ms,
-                                                            acc.period_ms,
-                                                            acc.is_expiring,
-                                                            16.0,
-                                                            palette,
-                                                        )
-                                                        .into_any_element(),
+                                                        OtpType::Totp => div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(24.0))
+                                                            .child(countdown_timer(
+                                                                acc.remaining_ms,
+                                                                acc.period_ms,
+                                                                acc.is_expiring,
+                                                                16.0,
+                                                                palette,
+                                                            ))
+                                                            .into_any_element(),
                                                         OtpType::Hotp => {
                                                             let mut btn = div()
                                                                 .id(ElementId::Name(
@@ -698,6 +703,11 @@ fn footer_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .debug_selector(|| id.into())
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(6.0))
@@ -722,8 +732,11 @@ mod tests {
     use liteauth_core::vault::model::AddAccountInput;
     use liteauth_core::vault::storage::VaultStorage;
 
-    #[gpui::test]
-    fn quick_popup_filters_copies_and_enforces_hotp_cooldown(cx: &mut TestAppContext) {
+    fn make_test_state() -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        Arc<InMemoryClipboardBackend>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let cb = Arc::new(InMemoryClipboardBackend::default());
         let state = Arc::new(
@@ -739,6 +752,34 @@ mod tests {
             )
             .unwrap(),
         );
+        (dir, state, cb)
+    }
+
+    #[gpui::test]
+    fn quick_popup_footer_buttons_have_equal_widths(cx: &mut TestAppContext) {
+        let (_dir, state, _) = make_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (_, visual_cx) =
+            cx.add_window_view(|window, cx| QuickPopupWindow::new(controller, window, cx));
+        visual_cx.simulate_resize(gpui::size(px(344.0), px(410.0)));
+        visual_cx.run_until_parked();
+
+        let widths = [
+            "popup-footer-open",
+            "popup-footer-add",
+            "popup-footer-settings",
+            "popup-footer-quit",
+        ]
+        .map(|selector| visual_cx.debug_bounds(selector).unwrap().size.width);
+        assert_eq!(
+            widths, [widths[0]; 4],
+            "footer buttons must share one width"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_popup_filters_copies_and_enforces_hotp_cooldown(cx: &mut TestAppContext) {
+        let (_dir, state, cb) = make_test_state();
         let hotp = state
             .add_account(AddAccountInput {
                 issuer: "YubiCo".into(),

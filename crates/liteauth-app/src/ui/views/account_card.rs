@@ -7,7 +7,7 @@ use liteauth_core::otp::OtpType;
 use liteauth_core::vault::model::AccountOtpView;
 
 use crate::theme::ThemePalette;
-use crate::ui::primitives::button::md_icon_button;
+use crate::ui::primitives::button::{md_icon_button, MD_ICON_BUTTON_SIZE};
 use crate::ui::primitives::countdown_timer::countdown_timer;
 use crate::ui::primitives::icon::render_icon;
 
@@ -64,6 +64,27 @@ pub struct AccountCardCallbacks {
     pub on_drop_reorder: DropHandler,
 }
 
+// Equal-height rows put the overflow, countdown and refresh controls on one axis.
+fn card_line() -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .w_full()
+        .h(px(MD_ICON_BUTTON_SIZE))
+        .flex_shrink_0()
+}
+
+fn action_slot(index: usize, kind: &'static str) -> gpui::Div {
+    div()
+        .debug_selector(move || format!("card-{kind}-slot-{index}"))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(MD_ICON_BUTTON_SIZE))
+        .flex_shrink_0()
+}
+
 /// Google Authenticator parity single-column 2FA card with fixed uniform height for O(1) virtualization.
 #[allow(clippy::too_many_arguments)]
 pub fn render_account_card(
@@ -111,16 +132,16 @@ pub fn render_account_card(
     let on_drop_reorder = callbacks.on_drop_reorder;
 
     let mut card = div()
+        .debug_selector(move || format!("account-card-{index}"))
         .id(ElementId::Name(SharedString::from(format!(
             "account-card-{index}"
         ))))
         .flex()
         .flex_col()
-        .justify_between()
         .w_full()
         .h(px(94.0))
         .px(px(14.0))
-        .py(px(10.0))
+        .py(px(4.0))
         .rounded(px(12.0))
         .bg(bg)
         .border_1()
@@ -137,35 +158,23 @@ pub fn render_account_card(
             on_context_menu(ev, window, cx);
         })
         .child(
-            // Header row: Pin indicator + Issuer (Name) + Overflow ⋮ menu
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .w_full()
+            card_line()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
+                        .debug_selector(move || format!("card-title-{index}"))
                         .flex_1()
                         .min_w_0()
-                        .when(account.pinned, |this| {
-                            this.child(render_icon("icons/pin.svg", 13.0, palette.primary))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(14.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(title),
-                        ),
+                        .truncate()
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(title),
                 )
-                .child(md_icon_button(
+                .when(account.pinned, |this| {
+                    this.child(render_icon("icons/pin.svg", 13.0, palette.primary))
+                })
+                .child(action_slot(index, "menu").child(md_icon_button(
                     ElementId::Name(SharedString::from(format!("card-menu-{index}"))),
                     "icons/more-vert.svg",
                     16.0,
@@ -175,63 +184,61 @@ pub fn render_account_card(
                         cx.stop_propagation();
                         on_open_menu(ev, window, cx);
                     },
-                )),
+                ))),
         )
         .child(
-            // Code row: Large tabular-nums grouped OTP + Countdown pie or HOTP refresh
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .w_full()
+            card_line()
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .debug_selector(move || format!("card-code-{index}"))
+                        .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .font_family("monospace")
-                                .text_size(px(28.0))
-                                .line_height(px(32.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(code_color)
-                                .child(formatted_code),
-                        )
-                        .when(!account.note.trim().is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .max_w(px(260.0))
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(palette.text_tertiary)
-                                    .child(account.note.clone()),
-                            )
-                        }),
+                        .whitespace_nowrap()
+                        .font_family("monospace")
+                        .text_size(px(28.0))
+                        .line_height(px(32.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(code_color)
+                        .child(formatted_code),
                 )
                 .child(match account.otp_type {
-                    OtpType::Totp => countdown_timer(
-                        account.remaining_ms,
-                        account.period_ms,
-                        account.is_expiring,
-                        24.0,
-                        palette,
-                    )
-                    .into_any_element(),
-                    OtpType::Hotp => md_icon_button(
-                        ElementId::Name(SharedString::from(format!("card-hotp-{index}"))),
-                        "icons/refresh.svg",
-                        18.0,
-                        false,
-                        palette,
-                        move |ev, window, cx| {
-                            cx.stop_propagation();
-                            on_refresh_hotp(ev, window, cx);
-                        },
-                    )
-                    .into_any_element(),
+                    OtpType::Totp => action_slot(index, "totp")
+                        .child(countdown_timer(
+                            account.remaining_ms,
+                            account.period_ms,
+                            account.is_expiring,
+                            24.0,
+                            palette,
+                        ))
+                        .into_any_element(),
+                    OtpType::Hotp => action_slot(index, "hotp")
+                        .child(md_icon_button(
+                            ElementId::Name(SharedString::from(format!("card-hotp-{index}"))),
+                            "icons/refresh.svg",
+                            18.0,
+                            false,
+                            palette,
+                            move |ev, window, cx| {
+                                cx.stop_propagation();
+                                on_refresh_hotp(ev, window, cx);
+                            },
+                        ))
+                        .into_any_element(),
                 }),
-        );
+        )
+        // The two fixed rows leave 16 px for a note, without moving the code.
+        .when(!account.note.trim().is_empty(), |this| {
+            this.child(
+                div()
+                    .debug_selector(move || format!("card-note-{index}"))
+                    .w_full()
+                    .truncate()
+                    .line_height(px(16.0))
+                    .text_size(px(11.0))
+                    .text_color(palette.text_tertiary)
+                    .child(account.note.clone()),
+            )
+        });
 
     if draggable {
         card = card
