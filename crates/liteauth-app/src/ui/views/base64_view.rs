@@ -80,6 +80,8 @@ pub struct Base64DecoderView {
     controller: Entity<AppController>,
     input: Entity<TextInput>,
     settings: Base64Settings,
+    compact: bool,
+    notice: Option<String>,
     input_size: usize,
     result: Conversion,
     preview_limit: usize,
@@ -93,6 +95,26 @@ impl Base64DecoderView {
         palette: ThemePalette,
         window: &mut Window,
         cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_layout(controller, palette, window, cx, false)
+    }
+
+    /// Creates a compact, scrollable Base64 editor for the tray quick popup.
+    pub(crate) fn new_compact(
+        controller: Entity<AppController>,
+        palette: ThemePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_layout(controller, palette, window, cx, true)
+    }
+
+    fn new_with_layout(
+        controller: Entity<AppController>,
+        palette: ThemePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        compact: bool,
     ) -> Self {
         let session = controller.read(cx).base64_session().clone();
         let settings = session.settings;
@@ -118,13 +140,18 @@ impl Base64DecoderView {
                 let raw = Zeroizing::new(this.input.read(cx).text().to_owned());
                 this.apply_raw_input(&raw, cx);
             }
-            TextInputEvent::MaxLengthExceeded { .. } => this.toast(this.limit_message(), cx),
+            TextInputEvent::MaxLengthExceeded { .. } => {
+                let message = this.limit_message();
+                this.toast(message, cx);
+            }
             TextInputEvent::Submit => {}
         });
         Self {
             controller,
             input,
             settings,
+            compact,
+            notice: None,
             input_size: input_size(&session.raw_input, settings.mode),
             result: Conversion::run(&session.raw_input, settings),
             preview_limit: preview_chunk(settings),
@@ -137,6 +164,9 @@ impl Base64DecoderView {
         let controller = self.controller.read(cx);
         let session = controller.base64_session();
         let locked = !controller.status().unlocked;
+        if locked {
+            self.notice = None;
+        }
         // Keep work in flight when returning to an unchanged session. Lock always cancels it.
         if !locked
             && self.settings == session.settings
@@ -179,6 +209,10 @@ impl Base64DecoderView {
         self.input.clone()
     }
 
+    pub(crate) fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn limit_message(&self) -> String {
         match self.settings.mode {
             Base64Mode::Decode => DECODE_LIMIT_MESSAGE.to_owned(),
@@ -186,9 +220,14 @@ impl Base64DecoderView {
         }
     }
 
-    fn toast(&self, message: String, cx: &mut Context<Self>) {
-        self.controller
-            .update(cx, |c, cx| c.notify_toast(message, cx));
+    fn toast(&mut self, message: String, cx: &mut Context<Self>) {
+        if self.compact {
+            self.notice = Some(message);
+            cx.notify();
+        } else {
+            self.controller
+                .update(cx, |c, cx| c.notify_toast(message, cx));
+        }
     }
 
     fn persist_session(&self, cx: &mut Context<Self>) {
@@ -204,6 +243,7 @@ impl Base64DecoderView {
         if !self.controller.read(cx).status().unlocked {
             return;
         }
+        self.notice = None;
         let value = match self.settings.mode {
             Base64Mode::Decode => {
                 let sanitized = sanitize_base64_input(raw);
@@ -344,6 +384,11 @@ impl Render for Base64DecoderView {
         self.input.update(cx, |ti, _| ti.set_palette(palette));
 
         let view = cx.entity().downgrade();
+        let (padding, gap) = if self.compact {
+            (8.0, 8.0)
+        } else {
+            (12.0, 12.0)
+        };
         div()
             .id("base64-view-scroll")
             .flex()
@@ -351,8 +396,8 @@ impl Render for Base64DecoderView {
             .flex_1()
             .w_full()
             .overflow_y_scroll()
-            .p(px(12.0))
-            .gap(px(12.0))
+            .p(px(padding))
+            .gap(px(gap))
             .child(md_choice_bar(
                 "b64-mode",
                 &[(Base64Mode::Decode, "解码"), (Base64Mode::Encode, "编码")],
@@ -365,6 +410,17 @@ impl Render for Base64DecoderView {
             .child(self.render_input_card(palette, cx))
             .child(self.render_options(palette, cx))
             .child(self.render_output_card(palette, cx))
+            .when_some(self.notice.clone(), |view, notice| {
+                view.child(
+                    div()
+                        .p(px(if self.compact { 6.0 } else { 8.0 }))
+                        .rounded(px(8.0))
+                        .bg(palette.primary_container)
+                        .text_size(px(11.0))
+                        .text_color(palette.on_primary_container)
+                        .child(notice),
+                )
+            })
     }
 }
 
@@ -384,12 +440,13 @@ impl Base64DecoderView {
                 }),
             _ => badges,
         };
-        card(palette)
+        card(palette, self.compact)
             .child(
                 toolbar()
                     .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(label))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .gap(px(6.0))
                             .child(md_button(
@@ -511,7 +568,7 @@ impl Base64DecoderView {
                 Base64Mode::Decode => "正在离线解码大文本…",
                 Base64Mode::Encode => "正在离线编码大文本…",
             };
-            return card(palette)
+            return card(palette, self.compact)
                 .text_color(palette.text_secondary)
                 .child(message)
                 .into_any_element();
@@ -522,7 +579,7 @@ impl Base64DecoderView {
                     Base64Mode::Decode => "输入或粘贴 Base64 字符串后，将实时显示解码结果",
                     Base64Mode::Encode => "输入或粘贴 UTF-8 原文后，将实时显示编码结果",
                 };
-                card(palette)
+                card(palette, self.compact)
                     .text_color(palette.text_tertiary)
                     .text_center()
                     .child(message)
@@ -577,7 +634,7 @@ impl Base64DecoderView {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        card(palette)
+        card(palette, self.compact)
             .bg(palette.warning_bg)
             .border_color(palette.warning)
             .text_color(palette.warning)
@@ -606,7 +663,7 @@ impl Base64DecoderView {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        card(palette)
+        card(palette, self.compact)
             .child(toolbar().child(badge_pill(label, palette)).child(md_button(
                 "b64-copy-output-btn",
                 "复制结果",
@@ -697,12 +754,12 @@ fn text_preview(text: &str, limit: usize) -> (String, bool) {
     (text[..end.unwrap_or(text.len())].to_owned(), end.is_some())
 }
 
-fn card(palette: ThemePalette) -> gpui::Div {
+fn card(palette: ThemePalette, compact: bool) -> gpui::Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
+        .gap(px(if compact { 6.0 } else { 8.0 }))
+        .p(px(if compact { 8.0 } else { 12.0 }))
         .rounded(px(12.0))
         .bg(palette.surface)
         .border_1()

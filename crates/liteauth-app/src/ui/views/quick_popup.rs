@@ -13,13 +13,16 @@ use liteauth_core::otp::OtpType;
 use liteauth_core::vault::model::{AccountOtpView, AuthMode};
 use zeroize::Zeroizing;
 
-use crate::actions::{ActivateSelected, DismissOrHide, SelectNext, SelectPrev};
+use crate::actions::{
+    ActivateSelected, DismissOrHide, SelectNext, SelectPrev, SwitchQuickPopupBase64,
+};
 use crate::app_controller::{AppController, AppEvent, MainWindowAction};
 use crate::theme::ThemePalette;
 use crate::ui::primitives::button::{md_button, md_icon_button, ButtonVariant};
 use crate::ui::primitives::countdown_timer::countdown_timer;
 use crate::ui::primitives::icon::render_icon;
 use crate::ui::primitives::text_input::{TextInput, TextInputEvent, TextInputOptions};
+use crate::ui::views::base64_view::Base64DecoderView;
 
 const HOTP_COOLDOWN_MS: u64 = 1_000;
 const COPY_AUTO_HIDE_MS: u64 = 320;
@@ -34,6 +37,8 @@ pub struct QuickPopupWindow {
     focus_handle: FocusHandle,
     search_input: Entity<TextInput>,
     unlock_input: Entity<TextInput>,
+    base64_view: Entity<Base64DecoderView>,
+    showing_base64: bool,
     selected_index: usize,
     copied_id: Option<String>,
     hotp_cooling_ids: HashSet<String>,
@@ -82,6 +87,8 @@ impl QuickPopupWindow {
                 cx,
             )
         });
+        let base64_view =
+            cx.new(|cx| Base64DecoderView::new_compact(controller.clone(), palette, window, cx));
 
         let unlocked = controller.read(cx).status().unlocked;
         if unlocked {
@@ -100,6 +107,8 @@ impl QuickPopupWindow {
             |this, _, event: &AppEvent, window, cx| match event {
                 AppEvent::VaultLocked => {
                     this.reset_sensitive_state(cx);
+                    this.base64_view
+                        .update(cx, |view, cx| view.sync_from_controller_session(cx));
                     let fh = this.unlock_input.focus_handle(cx);
                     fh.focus(window, cx);
                     cx.notify();
@@ -161,6 +170,8 @@ impl QuickPopupWindow {
             focus_handle,
             search_input,
             unlock_input,
+            base64_view,
+            showing_base64: false,
             selected_index: 0,
             copied_id: None,
             hotp_cooling_ids: HashSet::new(),
@@ -178,6 +189,7 @@ impl QuickPopupWindow {
         self.selected_index = 0;
         self.unlock_error = None;
         self.unlocking = false;
+        self.showing_base64 = false;
         self.search_input.update(cx, |i, cx| i.clear(cx));
         self.unlock_input.update(cx, |i, cx| i.clear(cx));
     }
@@ -291,6 +303,9 @@ impl QuickPopupWindow {
     }
 
     fn on_select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_base64 {
+            return;
+        }
         let len = self.visible_accounts(cx).len();
         if len == 0 {
             return;
@@ -302,6 +317,9 @@ impl QuickPopupWindow {
     }
 
     fn on_select_prev(&mut self, _: &SelectPrev, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_base64 {
+            return;
+        }
         let len = self.visible_accounts(cx).len();
         if len == 0 {
             return;
@@ -312,12 +330,39 @@ impl QuickPopupWindow {
         cx.notify();
     }
 
+    fn on_switch_base64(
+        &mut self,
+        _: &SwitchQuickPopupBase64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.controller.read(cx).status().unlocked {
+            return;
+        }
+        self.hide_task = None;
+        self.copied_id = None;
+        self.showing_base64 = !self.showing_base64;
+        if self.showing_base64 {
+            self.base64_view.update(cx, |view, cx| {
+                view.sync_from_controller_session(cx);
+                view.focus_input(window, cx);
+            });
+        } else {
+            let fh = self.search_input.focus_handle(cx);
+            fh.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn on_activate_selected(
         &mut self,
         _: &ActivateSelected,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.showing_base64 {
+            return;
+        }
         let list = self.visible_accounts(cx);
         if list.is_empty() {
             return;
@@ -329,7 +374,16 @@ impl QuickPopupWindow {
         }
     }
 
-    fn on_dismiss(&mut self, _: &DismissOrHide, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_dismiss(&mut self, _: &DismissOrHide, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_base64 {
+            self.showing_base64 = false;
+            self.hide_task = None;
+            self.copied_id = None;
+            let fh = self.search_input.focus_handle(cx);
+            fh.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if !self.search_input.read(cx).is_empty() {
             self.search_input.update(cx, |i, cx| i.clear(cx));
             self.selected_index = 0;
@@ -348,6 +402,7 @@ impl Render for QuickPopupWindow {
         let palette = ThemePalette::resolve(status.settings.theme, window.appearance());
         self.search_input.update(cx, |i, _| i.set_palette(palette));
         self.unlock_input.update(cx, |i, _| i.set_palette(palette));
+        let showing_base64 = self.showing_base64 && status.unlocked && !status.corrupted;
 
         let body = if status.corrupted {
             div()
@@ -434,16 +489,37 @@ impl Render for QuickPopupWindow {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .child(
-                    // Search header row
+                .child(if showing_base64 {
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .p(px(10.0))
+                        .p(px(6.0))
                         .border_b_1()
                         .border_color(palette.divider)
-                        .child(div().flex_1().child(self.search_input.clone()))
+                        .child(md_button(
+                            "popup-base64-back",
+                            "‹ 2FA",
+                            ButtonVariant::Text,
+                            false,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.showing_base64 = false;
+                                this.hide_task = None;
+                                this.copied_id = None;
+                                let fh = this.search_input.focus_handle(cx);
+                                fh.focus(window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("Base64 编解码"),
+                        )
                         .when(status.auth_mode == AuthMode::MasterPassword, |this| {
                             this.child(md_icon_button(
                                 "popup-lock-btn",
@@ -455,9 +531,51 @@ impl Render for QuickPopupWindow {
                                     this.controller.update(cx, |c, cx| c.lock_vault(cx));
                                 }),
                             ))
-                        }),
-                )
-                .child(if accounts.is_empty() {
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .p(px(10.0))
+                        .border_b_1()
+                        .border_color(palette.divider)
+                        .child(div().flex_1().child(self.search_input.clone()))
+                        .child(md_button(
+                            "popup-base64-open",
+                            "Base64",
+                            ButtonVariant::Secondary,
+                            false,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.hide_task = None;
+                                this.copied_id = None;
+                                this.showing_base64 = true;
+                                this.base64_view.update(cx, |view, cx| {
+                                    view.sync_from_controller_session(cx);
+                                    view.focus_input(window, cx);
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .when(status.auth_mode == AuthMode::MasterPassword, |this| {
+                            this.child(md_icon_button(
+                                "popup-lock-btn",
+                                "icons/lock.svg",
+                                16.0,
+                                false,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.controller.update(cx, |c, cx| c.lock_vault(cx));
+                                }),
+                            ))
+                        })
+                        .into_any_element()
+                })
+                .child(if showing_base64 {
+                    self.base64_view.clone().into_any_element()
+                } else if accounts.is_empty() {
                     div()
                         .flex()
                         .flex_1()
@@ -639,6 +757,7 @@ impl Render for QuickPopupWindow {
             .on_action(cx.listener(Self::on_select_next))
             .on_action(cx.listener(Self::on_select_prev))
             .on_action(cx.listener(Self::on_activate_selected))
+            .on_action(cx.listener(Self::on_switch_base64))
             .on_action(cx.listener(Self::on_dismiss))
             .child(body)
             // Compact footer bar
@@ -661,28 +780,32 @@ impl Render for QuickPopupWindow {
                                 .update(cx, |c, cx| c.request_show_main_window(cx));
                         }),
                     ))
-                    .child(footer_btn(
-                        "popup-footer-add",
-                        "+ 添加",
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.controller.update(cx, |c, cx| {
-                                c.request_show_main_window(cx);
-                                c.request_main_action(MainWindowAction::OpenAddAccount, cx);
-                            });
-                        }),
-                    ))
-                    .child(footer_btn(
-                        "popup-footer-settings",
-                        "设置",
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.controller.update(cx, |c, cx| {
-                                c.request_show_main_window(cx);
-                                c.request_main_action(MainWindowAction::OpenSettings, cx);
-                            });
-                        }),
-                    ))
+                    .when(!showing_base64, |footer| {
+                        footer.child(footer_btn(
+                            "popup-footer-add",
+                            "+ 添加",
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |c, cx| {
+                                    c.request_show_main_window(cx);
+                                    c.request_main_action(MainWindowAction::OpenAddAccount, cx);
+                                });
+                            }),
+                        ))
+                    })
+                    .when(!showing_base64, |footer| {
+                        footer.child(footer_btn(
+                            "popup-footer-settings",
+                            "设置",
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |c, cx| {
+                                    c.request_show_main_window(cx);
+                                    c.request_main_action(MainWindowAction::OpenSettings, cx);
+                                });
+                            }),
+                        ))
+                    })
                     .child(footer_btn(
                         "popup-footer-quit",
                         "退出",
@@ -724,6 +847,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::app_controller::Base64Mode;
     use gpui::{AppContext, TestAppContext};
     use liteauth_core::otp::OtpAlgorithm;
     use liteauth_core::state::AppState;
@@ -821,5 +945,119 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    fn quick_popup_base64_decodes_encodes_copies_and_returns_to_accounts(cx: &mut TestAppContext) {
+        cx.update(crate::actions::bind_keys);
+        let (_dir, state, clipboard) = make_test_state();
+        let controller = cx.new(|cx| AppController::new(state, cx));
+        let (popup, visual_cx) =
+            cx.add_window_view(|window, cx| QuickPopupWindow::new(controller.clone(), window, cx));
+        visual_cx.simulate_resize(gpui::size(px(344.0), px(410.0)));
+        visual_cx.run_until_parked();
+
+        let base64_button = visual_cx
+            .debug_bounds("popup-base64-open")
+            .expect("Base64 entry should be visible")
+            .center();
+        visual_cx.simulate_click(base64_button, gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, app| {
+            popup.update(app, |popup, cx| {
+                assert!(popup.showing_base64);
+                popup
+                    .base64_view
+                    .update(cx, |view, cx| view.set_mode(Base64Mode::Encode, cx));
+            });
+        });
+        visual_cx.run_until_parked();
+        let paste_button = visual_cx
+            .debug_bounds("b64-paste-btn")
+            .expect("Base64 paste button should be visible")
+            .center();
+        clipboard.set_text(" Hello\n").unwrap();
+        visual_cx.simulate_click(paste_button, gpui::Modifiers::none());
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|_, app| {
+            popup.update(app, |popup, cx| {
+                assert!(popup.showing_base64);
+                let base64 = popup.base64_view.clone();
+                base64.update(cx, |view, cx| {
+                    assert_eq!(view.input_entity().read(cx).text(), " Hello\n");
+                    assert_eq!(view.encoded_output(), Some("IEhlbGxvCg=="));
+                    view.set_mode(Base64Mode::Decode, cx);
+                    clipboard.set_text("SGVsbG8sIEdQVUkh").unwrap();
+                    view.paste_from_clipboard(cx);
+                    assert!(matches!(
+                        view.decode_result(),
+                        liteauth_core::base64::Base64DecodeResult::Ok(ok)
+                            if ok.text == "Hello, GPUI!"
+                    ));
+                    view.copy_full_output(cx);
+                });
+                assert_eq!(
+                    clipboard.get_text().unwrap().as_deref(),
+                    Some("Hello, GPUI!")
+                );
+
+                clipboard.set_text(" Hello\n").unwrap();
+                base64.update(cx, |view, cx| {
+                    view.set_mode(Base64Mode::Encode, cx);
+                    view.paste_from_clipboard(cx);
+                    assert_eq!(view.encoded_output(), Some("IEhlbGxvCg=="));
+                    view.copy_full_output(cx);
+                });
+                assert_eq!(
+                    clipboard.get_text().unwrap().as_deref(),
+                    Some("IEhlbGxvCg==")
+                );
+            });
+        });
+
+        // Escape returns to account search; Ctrl+B restores the Base64 editor and its input.
+        visual_cx.simulate_keystrokes("escape");
+        visual_cx.update(|_, app| {
+            popup.update(app, |popup, cx| {
+                assert!(!popup.showing_base64);
+                assert!(popup.search_input.read(cx).is_empty());
+            });
+        });
+        visual_cx.simulate_keystrokes("ctrl-b");
+        visual_cx.update(|_, app| {
+            popup.update(app, |popup, cx| {
+                assert!(popup.showing_base64);
+                let base64 = popup.base64_view.clone();
+                base64.update(cx, |view, cx| {
+                    assert_eq!(view.input_entity().read(cx).text(), " Hello\n");
+                    assert!(view.encoded_output().is_some());
+                });
+                popup.reset_sensitive_state(cx);
+                assert!(!popup.showing_base64);
+                assert_eq!(
+                    popup.base64_view.read(cx).input_entity().read(cx).text(),
+                    " Hello\n"
+                );
+            });
+        });
+        visual_cx.update(|_, app| {
+            controller.update(app, |controller, cx| controller.lock_vault(cx));
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, app| {
+            popup.update(app, |popup, cx| {
+                assert!(!popup.showing_base64);
+                assert!(popup
+                    .base64_view
+                    .read(cx)
+                    .input_entity()
+                    .read(cx)
+                    .is_empty());
+                assert!(popup.base64_view.read(cx).encoded_output().is_none());
+            });
+        });
+        visual_cx.simulate_keystrokes("ctrl-b");
+        visual_cx.update(|_, app| assert!(!popup.read(app).showing_base64));
     }
 }

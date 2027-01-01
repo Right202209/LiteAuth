@@ -10,6 +10,7 @@ actions!(
         DismissOrHide,
         SelectNext,
         SelectPrev,
+        SwitchQuickPopupBase64,
         ActivateSelected,
         InputBackspace,
         InputDelete,
@@ -39,6 +40,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SelectPrev, Some("MainWindow")),
         KeyBinding::new("enter", ActivateSelected, Some("MainWindow")),
         // QuickPopup shortcuts
+        KeyBinding::new("ctrl-b", SwitchQuickPopupBase64, Some("QuickPopup")),
         KeyBinding::new("escape", DismissOrHide, Some("QuickPopup")),
         KeyBinding::new("down", SelectNext, Some("QuickPopup")),
         KeyBinding::new("up", SelectPrev, Some("QuickPopup")),
